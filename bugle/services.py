@@ -14,7 +14,6 @@ from flask import g, jsonify, request, session
 
 from config import (
     APPS_TTL,
-    DEFAULT_APPS,
     DEFAULT_ORG,
     EMAIL_VERIFICATION,
     FRONTEND_URL,
@@ -225,9 +224,6 @@ def fly_app_names(workspace_id, org=None, force=False):
         return status, [], data
     apps = data.get("apps", []) if isinstance(data, dict) else []
     names = sorted(a["name"] for a in apps if isinstance(a, dict) and a.get("name"))
-    if org == DEFAULT_ORG and DEFAULT_APPS:
-        available = set(names)
-        names = [name for name in DEFAULT_APPS if name in available]
     with _cache_lock:
         _app_cache[cache_key] = {"at": now, "org": org, "apps": names}
     return 200, names, None

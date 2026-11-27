@@ -15,7 +15,6 @@ from flask import (
 )
 from werkzeug.security import check_password_hash, generate_password_hash
 from config import (
-    DEFAULT_APPS,
     DEFAULT_ORG,
     EMAIL_VERIFICATION,
     FRONTEND_URL,
@@ -69,7 +68,7 @@ def health():
     requested = request.args.get("org", "").strip()
     if requested and requested != org:
         return jsonify({"error": "unknown org"}), 400
-    apps = DEFAULT_APPS if org == DEFAULT_ORG else []
+    apps = []
     if g.user and g.workspace_id:
         with _cache_lock:
             cached = _app_cache.get((g.workspace_id, org))

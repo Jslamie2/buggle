@@ -27,7 +27,6 @@ GITHUB_CONNECTOR_ID = _get("BUGLE_GITHUB_CONNECTOR_ID", "_agkxKYI6ykn2PfIf6n9Qg"
 NEON_CONNECTOR_ID = _get("BUGLE_NEON_CONNECTOR_ID", "OJMn69QRWta-yO-Ox5DZ6A")
 GATEWAY_BASE_URL = _get("BUGLE_GATEWAY_BASE_URL").rstrip("/")
 DEFAULT_ORG = _get("BUGLE_ORG", "joe-slamie")
-DEFAULT_APPS = [a.strip() for a in _get("BUGLE_APPS", "231-stacker,campus-connect").split(",") if a.strip()]
 APPS_TTL = int(_get("BUGLE_APPS_TTL", "30"))
 SESSION_SECRET = _get("BUGLE_SESSION_SECRET")
 ENCRYPTION_KEY = _get("BUGLE_ENCRYPTION_KEY")

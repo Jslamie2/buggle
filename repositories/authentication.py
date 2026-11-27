@@ -2,6 +2,7 @@
 import hashlib
 import time
 import uuid
+from sqlalchemy import func
 from database import db
 from models import AuthAttempt, AuthLoginFailure, AuthToken, User, UserSession
 from .base import _commit
@@ -112,7 +113,8 @@ def get_user(user_id):
 
 
 def get_user_by_email(email):
-    return User.query.filter_by(email=email).first()
+    normalized_email = email.strip().lower()
+    return User.query.filter(func.lower(User.email) == normalized_email).first()
 
 
 def allow_auth_attempt(ip_hash, action, limit, window_seconds):

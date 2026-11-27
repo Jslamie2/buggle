@@ -13,7 +13,7 @@ from bugle.context_builder import build_context
 from bugle.events import EventEnvelope
 from bugle.integrations.redis_rest import RedisUnavailable, redis
 from bugle.services import FLY_API, MACHINES_API, fly_app_names, fly_get, get_machines
-from config import DEFAULT_APPS, DEFAULT_ORG, PROM_METRIC
+from config import DEFAULT_ORG, PROM_METRIC
 from repositories import fly_connections, observability
 
 _LOG_SECRET = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+|((?:api[_-]?key|token|password|secret)\s*[:=]\s*)[^\s,;]+")
