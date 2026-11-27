@@ -37,6 +37,9 @@ BUGGLE_KEY = _get("BUGGLE_KEY")
 MODEL_GATEWAY_URL = _get("BUGLE_MODEL_GATEWAY_URL")
 TELEGRAM_API = "https://api.telegram.org"
 BUGLE_CORS_ORIGINS = [o.strip() for o in _get("BUGLE_CORS_ORIGINS").split(",") if o.strip()]
+# "*" in BUGLE_CORS_ORIGINS allows any origin. Cross-site cookies need
+# BUGLE_COOKIE_SAMESITE=None (which browsers only honour with BUGLE_COOKIE_SECURE=true).
+COOKIE_SAMESITE = _get("BUGLE_COOKIE_SAMESITE", "Lax").capitalize()
 PUBLIC_URL = _get("BUGLE_PUBLIC_URL").rstrip("/")
 EMAIL_VERIFICATION = _get("BUGLE_EMAIL_VERIFICATION", "false").lower() in ("1", "true", "yes")
 SMTP_HOST = _get("BUGLE_SMTP_HOST")

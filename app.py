@@ -9,6 +9,7 @@ from werkzeug.exceptions import HTTPException
 
 from config import (
     BUGLE_CORS_ORIGINS,
+    COOKIE_SAMESITE,
     COOKIE_SECURE,
     DATABASE_PATH,
     NEON_DATABASE_URL,
@@ -56,7 +57,7 @@ def create_app(test_config=None):
         BUGLE_CORS_ORIGINS=BUGLE_CORS_ORIGINS,
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SECURE=COOKIE_SECURE,
-        SESSION_COOKIE_SAMESITE="Lax",
+        SESSION_COOKIE_SAMESITE=COOKIE_SAMESITE,
         PERMANENT_SESSION_LIFETIME=60 * 60 * 24 * 30,
         MAX_CONTENT_LENGTH=16 * 1024,
     )
@@ -172,15 +173,18 @@ def create_app(test_config=None):
         response.headers.setdefault("Cache-Control", "no-store")
         allowed_origins = app.config.get("BUGLE_CORS_ORIGINS", [])
         origin = request.headers.get("Origin", "")
-        if origin in allowed_origins:
+        if origin and ("*" in allowed_origins or origin in allowed_origins):
+            # Reflect the caller's origin; "*" cannot be combined with credentials.
             response.headers["Access-Control-Allow-Origin"] = origin
             response.headers["Access-Control-Allow-Credentials"] = "true"
-            response.headers[
-                "Access-Control-Allow-Headers"
-            ] = "Content-Type, Authorization, X-CSRF-Token, X-Buggle-Key"
+            response.headers["Access-Control-Allow-Headers"] = (
+                request.headers.get("Access-Control-Request-Headers")
+                or "Content-Type, Authorization, X-CSRF-Token, X-Buggle-Key"
+            )
             response.headers[
                 "Access-Control-Allow-Methods"
             ] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+            response.headers["Access-Control-Max-Age"] = "600"
             response.headers["Vary"] = "Origin"
         return response
 
