@@ -1,0 +1,1 @@
+"""Bugle application package."""

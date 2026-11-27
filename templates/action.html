@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bugle account action</title>
+<style>
+  :root { --bg:#0a0a0a; --panel:#141414; --line:#262626; --text:#f2f2f2; --muted:#aaa; --green:#00ff41; --red:#ff6b6b; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px system-ui,sans-serif; }
+  header { border-bottom:1px solid var(--line); padding:20px 24px; font:700 25px ui-monospace,monospace; letter-spacing:2px; }
+  header span { color:var(--green); }
+  main { width:min(520px,calc(100% - 32px)); margin:8vh auto; }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:24px; }
+  label { display:block; margin:16px 0 6px; color:var(--muted); }
+  input { width:100%; border:1px solid var(--line); border-radius:8px; background:#080808; color:var(--text); padding:12px; font:inherit; }
+  button { border:0; border-radius:8px; padding:11px 16px; margin-top:18px; color:#000; background:var(--green); font-weight:700; cursor:pointer; }
+  a { color:var(--green); }
+  .hint { color:var(--muted); line-height:1.5; }
+  #message { color:var(--red); min-height:1.5em; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<header>BUGLE<span>.</span></header>
+<main><section>
+  <h1 id="title"></h1>
+  <p id="description" class="hint"></p>
+  <form id="reset-form" hidden>
+    <label for="password">New password</label>
+    <input id="password" type="password" minlength="8" maxlength="1024" autocomplete="new-password" required>
+    <button type="submit">Save new password</button>
+  </form>
+  <button id="action-button" hidden></button>
+  <p id="message" role="status" aria-live="polite"></p>
+  <p><a href="/setup">Go to Bugle</a></p>
+</section></main>
+<script>
+const action = {{ action|tojson }};
+const token = {{ token|tojson }};
+let csrfToken = '';
+const title = document.getElementById('title');
+const description = document.getElementById('description');
+const button = document.getElementById('action-button');
+const message = document.getElementById('message');
+
+async function post(url, payload, csrf = false) {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', ...(csrf ? {'X-CSRF-Token': csrfToken} : {})},
+    body: JSON.stringify(payload), credentials: 'same-origin'
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || 'The request failed.');
+  return result;
+}
+
+async function init() {
+  if (!token) { message.textContent = 'This link is missing its token.'; return; }
+  if (action === 'verify') {
+    title.textContent = 'Verify your email';
+    description.textContent = 'Confirm this email address to activate your Bugle account.';
+    button.textContent = 'Verify email'; button.hidden = false;
+    button.onclick = async () => {
+      try { await post('/api/auth/verify', {token}); location.href = '/setup'; }
+      catch (error) { message.textContent = error.message; }
+    };
+  } else if (action === 'reset') {
+    title.textContent = 'Reset your password';
+    description.textContent = 'Choose a new password of at least 8 characters.';
+    document.getElementById('reset-form').hidden = false;
+    document.getElementById('reset-form').addEventListener('submit', async event => {
+      event.preventDefault();
+      try {
+        await post('/api/auth/reset-password', {token, password: document.getElementById('password').value});
+        location.href = '/setup';
+      } catch (error) { message.textContent = error.message; }
+    });
+  } else if (action === 'invite') {
+    title.textContent = 'Join a Bugle workspace';
+    const stateResponse = await fetch('/api/auth/session');
+    const state = await stateResponse.json();
+    csrfToken = state.csrf_token;
+    if (!state.authenticated) {
+      description.textContent = 'Sign in or create a Bugle account with the invited email, then open this invitation link again.';
+      return;
+    }
+    description.textContent = `You are signed in as ${state.user.email}. Accept the workspace invitation?`;
+    button.textContent = 'Accept invitation'; button.hidden = false;
+    button.onclick = async () => {
+      try {
+        await post('/api/workspaces/accept-invite', {token}, true);
+        location.href = '/';
+      } catch (error) { message.textContent = error.message; }
+    };
+  } else if (action === 'magic') {
+    title.textContent = 'Sign in to Bugle';
+    description.textContent = 'This one-time sign-in link expires after 15 minutes.';
+    try {
+      await post('/api/auth/magic-link/verify', {token});
+      location.href = '/setup';
+    } catch (error) { message.textContent = error.message; }
+  }
+}
+init().catch(error => { message.textContent = error.message; });
+</script>
+</body>
+</html>

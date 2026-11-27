@@ -1,0 +1,12 @@
+#!/usr/bin/env python3
+import json
+import sys
+
+prompt = sys.stdin.read()
+print("stub-wrapper: local Claude plumbing check")
+print(json.dumps({
+    "result": f"stub received {len(prompt)} prompt characters",
+    "session_id": "stub-session",
+    "total_cost_usd": 0,
+    "num_turns": 1,
+}))

@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bugle account setup</title>
+<style>
+  :root { --bg:#0a0a0a; --panel:#141414; --line:#262626; --text:#f2f2f2; --muted:#aaa; --green:#00ff41; --red:#ff6b6b; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px system-ui,sans-serif; }
+  header { border-bottom:1px solid var(--line); padding:20px 24px; font:700 25px ui-monospace,monospace; letter-spacing:2px; }
+  header span { color:var(--green); }
+  main { width:min(520px, calc(100% - 32px)); margin:8vh auto; }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:24px; }
+  h1 { margin-top:0; }
+  label { display:block; margin:16px 0 6px; color:var(--muted); }
+  input { width:100%; border:1px solid var(--line); border-radius:8px; background:#080808; color:var(--text); padding:12px; font:inherit; }
+  button { border:0; border-radius:8px; padding:11px 16px; margin-top:18px; color:#000; background:var(--green); font-weight:700; cursor:pointer; }
+  button.secondary { color:var(--green); background:transparent; border:1px solid var(--green); margin-left:8px; }
+  .hint { color:var(--muted); line-height:1.5; font-size:13px; }
+  #message { color:var(--red); min-height:1.5em; white-space:pre-wrap; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<header>BUGLE<span>.</span></header>
+<main>
+  <section id="account" hidden>
+    <h1>Your Bugle account</h1>
+    <p class="hint">Create an account or sign in to connect your Fly.io organization.</p>
+    <form id="account-form">
+      <label for="email">Email</label><input id="email" type="email" autocomplete="email" required>
+      <label for="password">Password</label><input id="password" type="password" minlength="8" autocomplete="current-password" required>
+      <button id="submit-account" type="submit">Sign in</button>
+      <button class="secondary" id="toggle-account" type="button">Create account</button>
+      <button class="secondary" id="forgot-password" type="button">Forgot password</button>
+      <button class="secondary" id="magic-link" type="button">Email me a sign-in link</button>
+    </form>
+    <button id="resend-verification" class="secondary" type="button" hidden>Resend verification email</button>
+  </section>
+  <section id="fly" hidden>
+    <h1>Connect Fly.io</h1>
+    <p class="hint">Enter a Fly API token, load the organizations it can access, then choose which organization this workspace should use. Bugle encrypts and stores the token only after you connect. A read-only token supports viewing; restarting machines requires write permission.</p>
+    <form id="fly-form">
+      <label for="token">Fly API token</label><input id="token" type="password" autocomplete="off" required>
+      <button id="load-organizations" type="button">Load organizations</button>
+      <label for="org">Choose a Fly organization</label>
+      <select id="org" required disabled style="width:100%;border:1px solid var(--line);border-radius:8px;background:#080808;color:var(--text);padding:12px;font:inherit">
+        <option value="">Load organizations first</option>
+      </select>
+      <button id="connect-organization" type="submit" disabled>Connect organization</button>
+    </form>
+    <p class="hint">You can disconnect or replace this organization from your account settings.</p>
+  </section>
+  <p id="message" role="status" aria-live="polite"></p>
+</main>
+<script>
+let csrfToken = '';
+let flyOrganizations = [];
+let creating = false;
+let forgetting = false;
+const message = document.getElementById('message');
+
+async function jsonRequest(url, options = {}) {
+  const response = await fetch(url, {
+    ...options,
+    headers: {'Content-Type': 'application/json', ...(options.headers || {})},
+    credentials: 'same-origin'
+  });
+  const body = await response.json();
+  if (!response.ok) throw new Error(body.error || `Request failed (${response.status})`);
+  return body;
+}
+
+async function showCurrentStep() {
+  message.textContent = '';
+  document.getElementById('account').hidden = true;
+  document.getElementById('fly').hidden = true;
+  try {
+    const state = await jsonRequest('/api/auth/session');
+    csrfToken = state.csrf_token;
+    if (!state.authenticated) {
+      document.getElementById('account').hidden = false;
+      document.getElementById('fly').hidden = true;
+      return;
+    }
+    if (state.fly_connected) {
+      location.href = '/';
+      return;
+    }
+    document.getElementById('account').hidden = true;
+    document.getElementById('fly').hidden = false;
+  } catch (error) {
+    if (error.message.includes('authentication required')) {
+      document.getElementById('account').hidden = false;
+      return;
+    }
+    message.textContent = error.message;
+  }
+}
+
+document.getElementById('magic-link').addEventListener('click', async () => {
+  message.textContent = '';
+  try {
+    const result = await jsonRequest('/api/auth/magic-link/request', {
+      method: 'POST', body: JSON.stringify({email: document.getElementById('email').value})
+    });
+    message.textContent = result.message || 'Check your email for a sign-in link.';
+  } catch (error) { message.textContent = error.message; }
+});
+
+document.getElementById('toggle-account').addEventListener('click', () => {
+  creating = !creating;
+  forgetting = false;
+  document.getElementById('submit-account').textContent = creating ? 'Create account' : 'Sign in';
+  document.getElementById('toggle-account').textContent = creating ? 'I already have an account' : 'Create account';
+  document.getElementById('password').autocomplete = creating ? 'new-password' : 'current-password';
+  document.getElementById('password').hidden = false;
+  document.querySelector('label[for="password"]').hidden = false;
+  document.getElementById('toggle-account').hidden = false;
+  document.getElementById('forgot-password').hidden = creating;
+  document.getElementById('submit-account').hidden = false;
+});
+
+document.getElementById('forgot-password').addEventListener('click', () => {
+  if (forgetting) {
+    forgetting = false;
+    document.getElementById('submit-account').textContent = 'Sign in';
+    document.getElementById('password').hidden = false;
+    document.getElementById('password').required = true;
+    document.querySelector('label[for="password"]').hidden = false;
+    document.getElementById('toggle-account').hidden = false;
+    document.getElementById('forgot-password').textContent = 'Forgot password';
+    return;
+  }
+  forgetting = true; creating = false;
+  document.getElementById('submit-account').textContent = 'Send reset link';
+  document.getElementById('password').hidden = true;
+  document.getElementById('password').required = false;
+  document.querySelector('label[for="password"]').hidden = true;
+  document.getElementById('toggle-account').hidden = true;
+  document.getElementById('forgot-password').textContent = 'Back to sign in';
+});
+
+document.getElementById('account-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  message.textContent = '';
+  try {
+    const email = document.getElementById('email').value;
+    if (forgetting) {
+      const result = await jsonRequest('/api/auth/forgot-password', {method: 'POST', body: JSON.stringify({email})});
+      message.textContent = result.message;
+      return;
+    }
+    const result = await jsonRequest(creating ? '/api/auth/signup' : '/api/auth/login', {
+      method: 'POST', body: JSON.stringify({email, password: document.getElementById('password').value})
+    });
+    if (result.verification_required) {
+      message.textContent = result.message;
+      document.getElementById('resend-verification').hidden = false;
+      creating = false;
+      document.getElementById('submit-account').textContent = 'Sign in';
+      document.getElementById('toggle-account').textContent = 'I already have an account';
+      return;
+    }
+    csrfToken = result.csrf_token;
+    await showCurrentStep();
+  } catch (error) {
+    message.textContent = error.message;
+    if (error.message.includes('verify your email')) document.getElementById('resend-verification').hidden = false;
+  }
+});
+
+document.getElementById('resend-verification').addEventListener('click', async () => {
+  try {
+    const result = await jsonRequest('/api/auth/resend-verification', {
+      method: 'POST', body: JSON.stringify({email: document.getElementById('email').value})
+    });
+    message.textContent = result.message;
+  } catch (error) { message.textContent = error.message; }
+});
+
+document.getElementById('token').addEventListener('input', () => {
+  flyOrganizations = [];
+  const select = document.getElementById('org');
+  select.replaceChildren(new Option('Load organizations first', ''));
+  select.disabled = true;
+  document.getElementById('connect-organization').disabled = true;
+});
+
+document.getElementById('load-organizations').addEventListener('click', async event => {
+  const button = event.currentTarget;
+  const token = document.getElementById('token').value.trim();
+  message.textContent = '';
+  if (!token) { message.textContent = 'Enter a Fly API token first.'; return; }
+  button.disabled = true;
+  button.textContent = 'Loading...';
+  try {
+    const result = await jsonRequest('/api/fly/organizations', {
+      method: 'POST',
+      headers: {'X-CSRF-Token': csrfToken},
+      body: JSON.stringify({token})
+    });
+    const select = document.getElementById('org');
+    flyOrganizations = result.organizations || [];
+    select.replaceChildren(new Option('Choose an organization', ''));
+    for (const organization of flyOrganizations) {
+      select.add(new Option(`${organization.name} (${organization.slug})`, organization.slug));
+    }
+    select.disabled = flyOrganizations.length < 2;
+    if (flyOrganizations.length === 1) {
+      select.value = flyOrganizations[0].slug;
+      message.textContent = `Organization found: ${flyOrganizations[0].name}.`;
+    }
+    document.getElementById('connect-organization').disabled = !flyOrganizations.length;
+    if (!flyOrganizations.length) message.textContent = 'This token has no organizations Bugle can access.';
+  } catch (error) {
+    message.textContent = error.message;
+  } finally {
+    button.disabled = false;
+    button.textContent = 'Load organizations';
+  }
+});
+
+document.getElementById('org').addEventListener('change', event => {
+  document.getElementById('connect-organization').disabled = !event.currentTarget.value;
+});
+
+document.getElementById('fly-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  message.textContent = '';
+  try {
+    const selectedOrg = document.getElementById('org').value;
+    if (flyOrganizations.length > 1 && !selectedOrg) throw new Error('Choose a Fly organization first.');
+    await jsonRequest('/api/fly/connection', {
+      method: 'POST', headers: {'X-CSRF-Token': csrfToken},
+      body: JSON.stringify({token: document.getElementById('token').value,
+        ...(selectedOrg ? {org: selectedOrg} : {})})
+    });
+    document.getElementById('token').value = '';
+    location.href = '/';
+  } catch (error) { message.textContent = error.message; }
+});
+
+showCurrentStep();
+</script>
+</body>
+</html>
