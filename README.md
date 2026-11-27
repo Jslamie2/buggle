@@ -1,4 +1,4 @@
-# Bugle
+# Buggle
 
 Bugle is a Flask service and Fly.io dashboard. Its backend stores account and
 workspace data in Flask-SQLAlchemy, durable telemetry in Neon Postgres, and hot
