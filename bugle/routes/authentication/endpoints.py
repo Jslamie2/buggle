@@ -38,12 +38,19 @@ bp = Blueprint("auth", __name__)
 
 @bp.get("/")
 def index():
+    if not g.user:
+        return render_template("status.html")
     org = connected_org(g.workspace_id) if g.workspace_id else None
     if not org:
         return redirect(url_for("auth.setup"))
     return render_template(
         "index.html", apps=[], org=org, mode="account", role=g.workspace_role
     )
+
+
+@bp.get("/status")
+def status_page():
+    return render_template("status.html")
 
 
 @bp.get("/setup")
