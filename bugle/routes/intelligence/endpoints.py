@@ -8,6 +8,8 @@ from flask import Blueprint, g, jsonify, request
 
 from bugle.integrations.redis_rest import RedisUnavailable, redis
 from repositories import observability
+from bugle.services import connected_org
+from bugle.workers import notify_job_queued
 
 bp = Blueprint("intelligence", __name__)
 
@@ -25,9 +27,11 @@ def _select_app(app_name):
 
 def _enqueue(kind, app_name, **fields):
     job_id = str(uuid.uuid4())
-    job = {"jobId": job_id, "kind": kind, "workspaceId": g.workspace_id, "app": app_name, **fields}
-    redis.set_job(job_id, {"status": "queued", "workspaceId": g.workspace_id, "app": app_name})
+    org = connected_org(g.workspace_id)
+    job = {"jobId": job_id, "kind": kind, "workspaceId": g.workspace_id, "org": org, "app": app_name, **fields}
+    redis.set_job(job_id, {"status": "queued", "workspaceId": g.workspace_id, "org": org, "app": app_name})
     redis.push("bugle:chat:queue", job)
+    notify_job_queued()
     return job_id
 
 
@@ -43,16 +47,11 @@ def chat():
     if error:
         return error
     question_hash = hashlib.sha256(" ".join(question.lower().split()).encode()).hexdigest()
-    cache_key = f"bugle:chat-cache:{g.workspace_id}:{app_name}:{question_hash}"
     try:
-        cached = redis.get(cache_key)
-        if isinstance(cached, str) and cached:
-            return jsonify({"status": "completed", "cached": True, "app": app_name, "answer": cached})
         cached = observability.cached_chat_answer(
             g.workspace_id, app_name, question_hash, time.time() - 600
         )
         if cached:
-            redis.set(cache_key, cached, ttl=600)
             return jsonify({"status": "completed", "cached": True, "app": app_name, "answer": cached})
         observability.add_chat_message(
             g.workspace_id, app_name, "user", question, question_hash=question_hash
@@ -80,21 +79,37 @@ def summary(path_app=None):
     app_name, error = _select_app((path_app or request.args.get("app", "")).strip())
     if error:
         return error
-    try:
-        cached = redis.get(f"bugle:summary:{g.workspace_id}:{app_name}")
-        if isinstance(cached, dict):
-            return jsonify({"whatHappened": cached.get("whatHappened", ""), "fix": cached.get("fix", "")})
-    except RedisUnavailable:
-        pass
-    row = observability.latest_summary(g.workspace_id, app_name)
+    org = connected_org(g.workspace_id)
+    row = observability.latest_summary(g.workspace_id, app_name, org=org)
     if row:
-        result = {"whatHappened": row.what_happened, "fix": row.fix}
-        try:
-            redis.set(f"bugle:summary:{g.workspace_id}:{app_name}", result, ttl=120)
-        except RedisUnavailable:
-            pass
+        result = {
+            "app": app_name,
+            "health": row.health or "unknown",
+            "title": row.title or "Issue summary",
+            "whatHappened": row.what_happened,
+            "fix": row.fix,
+            "createdAt": row.created_at,
+        }
         return jsonify(result)
-    return jsonify({"whatHappened": "No summary is available yet.", "fix": "Request a refresh to generate one."})
+    return jsonify({
+        "app": app_name,
+        "health": "unknown",
+        "title": "No diagnosis yet",
+        "whatHappened": "No summary is available yet.",
+        "fix": "Waiting for logs or a manual refresh.",
+    })
+
+
+@bp.get("/api/summary/history")
+def summary_history():
+    app_name, error = _select_app(request.args.get("app", "").strip())
+    if error:
+        return error
+    org = connected_org(g.workspace_id)
+    return jsonify({
+        "app": app_name,
+        "history": observability.summary_history(g.workspace_id, app_name, org=org),
+    })
 
 
 @bp.post("/api/summary/refresh")
@@ -104,21 +119,19 @@ def refresh_summary():
     if error:
         return error
     try:
-        cache_key = f"bugle:summary:{g.workspace_id}:{app_name}"
-        cached = redis.get(cache_key)
-        if isinstance(cached, dict):
-            return jsonify({"status": "completed", "cached": True, **cached})
-        latest = observability.latest_summary(g.workspace_id, app_name)
+        org = connected_org(g.workspace_id)
+        latest = observability.latest_summary(g.workspace_id, app_name, org=org)
         if latest and time.time() - latest.created_at < 120:
             result = {
                 "app": app_name,
+                "health": latest.health or "unknown",
+                "title": latest.title or "Issue summary",
                 "whatHappened": latest.what_happened,
                 "fix": latest.fix,
                 "createdAt": latest.created_at,
             }
-            redis.set(cache_key, result, ttl=120)
             return jsonify({"status": "completed", "cached": True, **result})
-        job_key = f"bugle:summary-job:{g.workspace_id}:{app_name}"
+        job_key = f"bugle:summary-job:{g.workspace_id}:{org}:{app_name}"
         existing_job_id = redis.get(job_key)
         if isinstance(existing_job_id, str):
             existing = redis.get_job(existing_job_id)

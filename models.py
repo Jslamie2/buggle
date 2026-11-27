@@ -75,6 +75,7 @@ class Hit(db.Model):
     workspace_id = db.Column(
         db.String, db.ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=True
     )
+    org = db.Column(db.String, nullable=True)
     app = db.Column(db.String, nullable=False)
     machine = db.Column(db.String, nullable=False, default="")
     method = db.Column(db.String, nullable=False, default="")
@@ -130,6 +131,7 @@ class LogEntry(db.Model):
         db.String, db.ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     app_name = db.Column(db.String, nullable=False)
+    org = db.Column(db.String)
     instance = db.Column(db.String)
     timestamp = db.Column(db.Float, nullable=False, index=True)
     level = db.Column(db.String, nullable=False, default="info")
@@ -149,6 +151,9 @@ class Summary(db.Model):
         db.String, db.ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     app_name = db.Column(db.String, nullable=False)
+    org = db.Column(db.String)
+    health = db.Column(db.String, nullable=False, default="unknown")
+    title = db.Column(db.String(160), nullable=False, default="Issue summary")
     what_happened = db.Column(db.Text, nullable=False)
     fix = db.Column(db.Text, nullable=False)
     created_at = db.Column(db.Float, nullable=False, index=True)
@@ -373,6 +378,7 @@ class WorkspaceHit(db.Model):
         nullable=False,
         index=True,
     )
+    org = db.Column(db.String, nullable=True)
     app = db.Column(db.String, nullable=False)
     machine = db.Column(db.String, nullable=False, default="")
     method = db.Column(db.String, nullable=False, default="")

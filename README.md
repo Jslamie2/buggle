@@ -1,8 +1,8 @@
 # Bugle
 
 Bugle is a Flask service and Fly.io dashboard. Its backend stores account and
-workspace data in Flask-SQLAlchemy, durable telemetry in Neon Postgres, and hot
-caches and asynchronous Claude jobs in Upstash Redis. `app.py` is the application
+workspace data in Flask-SQLAlchemy, durable telemetry in Neon Postgres, and
+asynchronous jobs and status in Upstash Redis. `app.py` is the application
 factory and keeps route registration small; domain endpoints live in named
 Blueprint folders under `bugle/routes/`, persistence lives in `repositories/`,
 and the ORM schema is in `models.py`.
@@ -73,9 +73,9 @@ app synced. No key or per-app setting is needed in the monitored app.
 `BUGLE_INGESTION_KEY` is now optional: if set, a request with a matching
 `X-Buggle-Key` is accepted as a fallback for non-Fly local testing.
 
-Hits are stored durably before the request succeeds, and Redis maintains
-70-second hit counters when configured. SDK transport errors do not change the
-monitored app's response.
+Hits are stored durably before the request succeeds. Request-rate endpoints
+aggregate from the database; they do not write duplicate counters to Redis.
+SDK transport errors do not change the monitored app's response.
 
 The SDKs live in a separate project, `../bugle-sdk` (Python in `python/`,
 Express middleware in `typescript/`). See its README for bundling and local
@@ -85,8 +85,8 @@ entry point (`BUGLE_URL` is only needed if the SDK has no built-in default).
 ## Logs, context, and Claude jobs
 
 The background poller reads configured workspace Fly connections every five
-seconds, deduplicates log rows by timestamp and message, stores logs in Neon,
-and updates Redis's short-lived latest-log cache. Log polling requires a working
+seconds, deduplicates log rows by timestamp and message, and stores logs in
+Neon. Redis is not used as a duplicate log cache. Log polling requires a working
 Fly connector adapter. The dashboard polls; this implementation uses neither
 WebSockets nor SSE.
 
@@ -97,13 +97,26 @@ repository files, recent chat, and open fixes in a fixed order with an estimated
 gateway protocol must be supplied before that provider can be connected.
 
 Chat and summary refresh return `202` with a job ID, enqueue in Redis, and are
-processed by a Flask worker thread. Claude is invoked as an argument list with
-the prompt on stdin, `shell=False`, and a 120-second timeout. Configure
-`BUGLE_CLAUDE_TARGET=local` and install Claude Code on the same host as Flask.
-The `sprite` target invokes `sprite exec -s bugle --stdin -- claude ...` for
-manual smoke checks; the backend worker intentionally uses its local binary.
-Jobs expire from Redis after one hour. Identical chat questions are cached for
-10 minutes, summaries for 120 seconds, and nightly cleanup purges expired SQL
+processed by a Flask worker thread. Summary jobs POST recent log and telemetry
+context as `{"text": ...}` to `BUGGLE_DIAGNOSER_URL`, defaulting to
+`https://bugle-ban56.sprites.app/agents/buggle_diagnoser/diagnose`. Calls have
+a 5-second connect timeout, a 120-second response timeout, and a 60,000
+character input limit. The `health`, `summary`, `issues`, and `solution` fields
+are validated and saved as timestamped history. New Fly log batches enqueue a
+summary job with active-job coalescing and a 10-second cooldown per app and
+organization. Summary and log
+records are organization-scoped. `GET /api/summary/history?app=<name>` returns
+the 50 newest summaries and fixes.
+
+Chat still invokes Claude Code with the prompt on stdin, `shell=False`, and a
+120-second timeout. Set `BUGGLE_CLAUDE_TARGET=local` only when Claude Code and
+its credentials are installed in the same runtime as Flask. The `sprite`
+target requires the Sprite CLI and its authentication in the Flask runtime.
+The default Docker image installs neither CLI; summary generation uses the
+remote diagnoser endpoint and does not require a local Claude CLI. Redis holds
+queued jobs and short-lived status only; SQL is the source of truth for hits,
+logs, and summary history. Jobs expire from Redis after one hour. Identical chat
+questions are cached in SQL for 10 minutes, and nightly cleanup purges expired
 rows (hits after 30 days, logs after 7 days, chat after 90 days).
 
 The Sprite fix agent is separate from Flask. It can submit labeled
@@ -135,10 +148,11 @@ require an owner/admin.
 | `GET /api/traffic` and `/api/traffic/<app>` | Fly traffic totals and time series |
 | `GET /api/logs/<app>` | Recent persisted app logs |
 | `POST /api/restart/<app>/<machine>` | Restart a machine (requires Fly write access) |
-| `GET /api/hits` | Workspace SDK events and last-minute counters |
+| `GET /api/hits` | Org-scoped workspace SDK events, `last_minute` totals, per-app `requests_per_minute` splits, and `machine_requests_per_minute` splits; each rate has `user`, `browser`, and `total` counts for the rolling last 60 seconds |
 | `GET /api/installations` | List apps and whether each has received SDK hits in the last 24h |
 | `POST /api/hit` | Store an SDK event; requires a Fly identity token (`Authorization: Bearer`), or `X-Buggle-Key` if the optional fallback is set |
-| `GET /api/summary?app=<app>` | Return cached or latest saved summary |
+| `GET /api/summary?app=<app>` | Return the latest saved summary |
+| `GET /api/summary/history?app=<app>` | Return up to 50 timestamped summaries and fixes, newest first |
 | `POST /api/summary/refresh` | Queue a summary job; returns `202` and `jobId` |
 | `POST /api/chat` | Queue `{app, question}`; returns `202` and `jobId` |
 | `GET /api/chat/<jobId>` | Read queued/running/completed/failed job status |

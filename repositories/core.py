@@ -33,6 +33,11 @@ def init_db():
     inspector = inspect(db.engine)
     user_columns = {item["name"] for item in inspector.get_columns("users")}
     hit_columns = {item["name"] for item in inspector.get_columns("hits")}
+    workspace_hit_columns = {
+        item["name"] for item in inspector.get_columns("workspace_hits")
+    }
+    log_columns = {item["name"] for item in inspector.get_columns("logs")}
+    summary_columns = {item["name"] for item in inspector.get_columns("summaries")}
     with db.engine.begin() as connection:
         if "email_verified" not in user_columns:
             connection.execute(
@@ -48,6 +53,24 @@ def init_db():
             )
         if "workspace_id" not in hit_columns:
             connection.execute(text("ALTER TABLE hits ADD COLUMN workspace_id VARCHAR"))
+        if "org" not in hit_columns:
+            connection.execute(text("ALTER TABLE hits ADD COLUMN org VARCHAR"))
+        if "org" not in workspace_hit_columns:
+            connection.execute(
+                text("ALTER TABLE workspace_hits ADD COLUMN org VARCHAR")
+            )
+        if "org" not in log_columns:
+            connection.execute(text("ALTER TABLE logs ADD COLUMN org VARCHAR"))
+        if "org" not in summary_columns:
+            connection.execute(text("ALTER TABLE summaries ADD COLUMN org VARCHAR"))
+        if "health" not in summary_columns:
+            connection.execute(
+                text("ALTER TABLE summaries ADD COLUMN health VARCHAR NOT NULL DEFAULT 'unknown'")
+            )
+        if "title" not in summary_columns:
+            connection.execute(
+                text("ALTER TABLE summaries ADD COLUMN title VARCHAR(160) NOT NULL DEFAULT 'Issue summary'")
+            )
         # Older SQLite schemas retain their original NOT NULL user_id and use
         # workspace_hits for workspace events. PostgreSQL can safely loosen it
         # so the shared global ingestion key does not require an account row.
@@ -124,6 +147,7 @@ def _migrate_legacy_user_data():
                 db.session.add(
                     WorkspaceHit(
                         workspace_id=wid,
+                        org=old.org,
                         app=old.app,
                         machine=old.machine,
                         method=old.method,

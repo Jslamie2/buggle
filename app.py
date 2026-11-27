@@ -6,6 +6,7 @@ from pathlib import Path
 from flask import Flask, g, jsonify, redirect, request, session, url_for
 from sqlalchemy import event
 from werkzeug.exceptions import HTTPException
+from bugle_sdk import BugleMiddleware
 
 from config import (
     BUGLE_CORS_ORIGINS,
@@ -223,6 +224,7 @@ def create_app(test_config=None):
 
 
 app = create_app()
+app.wsgi_app = BugleMiddleware(app.wsgi_app)
 
 if __name__ == "__main__":
     from config import PORT

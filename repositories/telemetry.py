@@ -1,5 +1,5 @@
 """Request event persistence and bounded history queries."""
-from sqlalchemy import func
+from sqlalchemy import case, func, or_
 from database import db
 from models import Hit, WorkspaceHit
 from .base import _commit
@@ -9,6 +9,7 @@ def add_workspace_hit(workspace_id, event):
     model = Hit if db.engine.dialect.name == "postgresql" else WorkspaceHit
     payload = {
         "workspace_id": workspace_id,
+        "org": event.get("org"),
         "app": event["app"],
         "machine": event["machine"],
         "method": event["method"],
@@ -31,12 +32,15 @@ def add_workspace_hit(workspace_id, event):
         _commit()
 
 
-def get_workspace_hits(workspace_id, since, apps=None):
+def get_workspace_hits(workspace_id, since, apps=None, org=None):
     model = Hit if db.engine.dialect.name == "postgresql" else WorkspaceHit
     counts_query = db.session.query(model.app, func.count(model.id)).filter(
         model.workspace_id == workspace_id, model.at >= since
     )
     recent_query = model.query.filter_by(workspace_id=workspace_id)
+    if org is not None:
+        counts_query = counts_query.filter(model.org == org)
+        recent_query = recent_query.filter(model.org == org)
     if apps is not None:
         if not apps:
             return {}, []
@@ -57,6 +61,54 @@ def get_workspace_hits(workspace_id, since, apps=None):
         for r in recent
     ]
     return ({app: count for app, count in rows}, hits)
+
+
+def get_workspace_request_rates(workspace_id, since, apps=None, org=None):
+    """Return rolling app and machine request counts split by dashboard polling."""
+    model = Hit if db.engine.dialect.name == "postgresql" else WorkspaceHit
+    if apps is not None and not apps:
+        return {"apps": {}, "machines": {}}
+
+    # Classify only safe-method calls to known dashboard polling/read APIs as
+    # browser traffic. Mutating requests (including login, chat submissions,
+    # and other click-triggered API actions) are organic user traffic even when
+    # their path shares a polling endpoint prefix. Unknown app paths also stay
+    # organic by default. This is intentionally path/method based so existing
+    # hit rows need no request-type schema migration.
+    browser_poll = or_(
+        model.path.in_(("/api/apps", "/api/hits", "/api/health", "/api/summary")),
+        model.path.like("/api/logs/%"),
+        model.path.like("/api/summary/%"),
+        model.path.like("/api/chat/%"),
+    )
+    browser_poll = browser_poll & model.method.in_(("GET", "HEAD"))
+    browser_count = func.coalesce(
+        func.sum(case((browser_poll, 1), else_=0)), 0
+    )
+    query = db.session.query(
+        model.app,
+        model.machine,
+        func.count(model.id),
+        browser_count,
+    ).filter(model.workspace_id == workspace_id, model.at >= since)
+    if org is not None:
+        query = query.filter(model.org == org)
+    if apps is not None:
+        query = query.filter(model.app.in_(apps))
+
+    app_rates = {}
+    machine_rates = {}
+    for app, machine, total, browser in query.group_by(model.app, model.machine).all():
+        machine_rates.setdefault(app, {})[machine] = {
+            "user": int(total - browser),
+            "browser": int(browser),
+            "total": int(total),
+        }
+        app_rate = app_rates.setdefault(app, {"user": 0, "browser": 0, "total": 0})
+        app_rate["user"] += int(total - browser)
+        app_rate["browser"] += int(browser)
+        app_rate["total"] += int(total)
+    return {"apps": app_rates, "machines": machine_rates}
 
 
 def add_hit(user_id, event):
@@ -105,9 +157,11 @@ def get_hits(user_id, since):
     )
 
 
-def hit_aggregates(workspace_id, app_name, since):
+def hit_aggregates(workspace_id, app_name, since, org=None):
     model = Hit if db.engine.dialect.name == "postgresql" else WorkspaceHit
     query = model.query.filter(model.workspace_id == workspace_id, model.app == app_name, model.at >= since)
+    if org is not None:
+        query = query.filter(model.org == org)
     rows = query.order_by(model.at.asc()).all()
     statuses = {}
     durations = []

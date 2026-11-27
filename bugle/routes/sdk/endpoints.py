@@ -5,7 +5,6 @@ import time
 from flask import Blueprint, g, jsonify, request
 
 from bugle.events import EventEnvelope
-from bugle.integrations.redis_rest import RedisUnavailable, redis
 from config import BUGLE_INGESTION_KEY
 from bugle.services import error_json, fly_app_names, requested_org
 from bugle.fly_identity import IdentityError, verify_fly_token
@@ -26,7 +25,7 @@ def list_installations():
         return error_json(detail, status)
     reporting = {
         name for name, count in telemetry.get_workspace_hits(
-            g.workspace_id, time.time() - 86400, apps=names
+            g.workspace_id, time.time() - 86400, apps=names, org=org
         )[0].items() if count
     }
     return jsonify(
@@ -64,7 +63,7 @@ def _org_is_active_somewhere(org):
 
 
 def _resolve_hit_source(body):
-    """Return (app_name, machine, workspace_ids, error_response) for a hit.
+    """Return (app_name, machine, org, workspace_ids, error_response).
 
     Fly identity tokens are the primary credential: the app, machine and org come
     from the signed token, never from the request body. The shared
@@ -75,9 +74,7 @@ def _resolve_hit_source(body):
         try:
             identity = verify_fly_token(auth[7:].strip(), org_allowed=_org_is_active_somewhere)
         except IdentityError as exc:
-            return None, None, None, (jsonify({"error": str(exc)}), 401)
-        # Hits carry no org column, and the synced apps table follows each
-        # workspace's active org, so only workspaces currently on this org match.
+            return None, None, None, None, (jsonify({"error": str(exc)}), 401)
         rows = (
             db.session.query(App.workspace_id)
             .join(
@@ -92,26 +89,36 @@ def _resolve_hit_source(body):
         )
         workspace_ids = {row[0] for row in rows}
         if not workspace_ids:
-            return None, None, None, (
+            return None, None, None, None, (
                 jsonify({"error": "app is not in an active Bugle organization"}),
                 404,
             )
         machine = identity["machine"] or str(body.get("machine", ""))
-        return identity["app"], machine, workspace_ids, None
+        return identity["app"], machine, identity["org"], workspace_ids, None
 
     supplied = request.headers.get("X-Buggle-Key", "")
     if BUGLE_INGESTION_KEY and secrets.compare_digest(supplied, BUGLE_INGESTION_KEY):
         app_name = str(body.get("app", "")).strip()
         if not app_name:
-            return None, None, None, (jsonify({"error": "app is required"}), 400)
-        workspace_ids = {row.workspace_id for row in App.query.filter_by(name=app_name).all()}
-        if len(workspace_ids) != 1:
-            return None, None, None, (
-                jsonify({"error": "app is unknown or mapped to multiple workspaces"}),
+            return None, None, None, None, (jsonify({"error": "app is required"}), 400)
+        rows = (
+            db.session.query(App.workspace_id, WorkspaceActiveFlyOrganization.org)
+            .join(
+                WorkspaceActiveFlyOrganization,
+                WorkspaceActiveFlyOrganization.workspace_id == App.workspace_id,
+            )
+            .filter(App.name == app_name)
+            .all()
+        )
+        mappings = {(workspace_id, org) for workspace_id, org in rows}
+        if len(mappings) != 1:
+            return None, None, None, None, (
+                jsonify({"error": "app is unknown or mapped to multiple workspaces or organizations"}),
                 404,
             )
-        return app_name, str(body.get("machine", "")), workspace_ids, None
-    return None, None, None, (jsonify({"error": "Fly identity token required"}), 401)
+        workspace_id, org = next(iter(mappings))
+        return app_name, str(body.get("machine", "")), org, {workspace_id}, None
+    return None, None, None, None, (jsonify({"error": "Fly identity token required"}), 401)
 
 
 @bp.post("/api/hit")
@@ -119,7 +126,7 @@ def hit():
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
         return jsonify({"error": "body must be JSON"}), 400
-    app_name, machine, workspace_ids, error = _resolve_hit_source(body)
+    app_name, machine, org, workspace_ids, error = _resolve_hit_source(body)
     if error:
         return error
     try:
@@ -131,6 +138,7 @@ def hit():
         return jsonify({"error": "status must be between 0 and 599"}), 400
     event = {
         "app": app_name,
+        "org": org,
         "machine": machine[:128],
         "method": str(body.get("method", ""))[:16],
         "path": str(body.get("path", ""))[:2048],
@@ -145,11 +153,6 @@ def hit():
             telemetry.add_workspace_hit(workspace_id, event)
     except Exception:
         return jsonify({"error": "could not store hit"}), 500
-    if redis.available:
-        try:
-            redis.increment(f"bugle:hits:{app_name}", ttl=70)
-        except RedisUnavailable:
-            pass
     return jsonify({"ok": True})
 
 
@@ -161,8 +164,24 @@ def hits():
     status, apps, detail = fly_app_names(g.workspace_id, org)
     if status != 200:
         return error_json(detail, status)
+    since = time.time() - 60
     counts, recent = telemetry.get_workspace_hits(
-        g.workspace_id, time.time() - 60, apps=apps
+        g.workspace_id, since, apps=apps, org=org
     )
     last_minute = {name: counts.get(name, 0) for name in apps}
-    return jsonify({"last_minute": last_minute, "hits": recent})
+    rates = telemetry.get_workspace_request_rates(
+        g.workspace_id, since, apps=apps, org=org
+    )
+    request_rates = {
+        name: rates["apps"].get(name, {"user": 0, "browser": 0, "total": 0})
+        for name in apps
+    }
+    machine_rates = {name: rates["machines"].get(name, {}) for name in apps}
+    return jsonify(
+        {
+            "last_minute": last_minute,
+            "requests_per_minute": request_rates,
+            "machine_requests_per_minute": machine_rates,
+            "hits": recent,
+        }
+    )

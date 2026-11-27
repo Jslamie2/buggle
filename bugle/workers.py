@@ -7,18 +7,25 @@ import time
 import uuid
 from datetime import datetime, timezone
 from urllib.parse import quote
+import requests
 
 from claude_call import ClaudeCallError, call_claude
 from bugle.context_builder import build_context
 from bugle.events import EventEnvelope
 from bugle.integrations.redis_rest import RedisUnavailable, redis
 from bugle.services import FLY_API, MACHINES_API, fly_app_names, fly_get, get_machines
-from config import DEFAULT_ORG, PROM_METRIC
+from config import BUGGLE_DIAGNOSER_URL, DEFAULT_ORG, PROM_METRIC
 from repositories import fly_connections, observability
 
 _LOG_SECRET = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+|((?:api[_-]?key|token|password|secret)\s*[:=]\s*)[^\s,;]+")
 _STARTED = set()
 _START_LOCK = threading.Lock()
+_JOB_WAKE = threading.Event()
+
+
+def notify_job_queued():
+    """Wake the local queue consumer after pushing a job to Redis."""
+    _JOB_WAKE.set()
 
 
 def _clean_log(value):
@@ -46,7 +53,7 @@ def _log_entries(payload):
     return values if isinstance(values, list) else []
 
 
-def _persist_logs(workspace_id, app_name, payload):
+def _persist_logs(workspace_id, org, app_name, payload):
     persisted = 0
     for item in _log_entries(payload)[:300]:
         if not isinstance(item, dict):
@@ -58,7 +65,11 @@ def _persist_logs(workspace_id, app_name, payload):
         message = _clean_log(attributes.get("message", item.get("message", "")))
         level = str(attributes.get("level", attributes.get("severity", "info"))).lower()
         instance = attributes.get("instance", item.get("instance"))
-        fingerprint = hashlib.sha256(f"{timestamp:.6f}\n{message}".encode()).hexdigest()
+        raw_timestamp = attributes.get("timestamp", item.get("timestamp"))
+        identity_time = f"{timestamp:.6f}" if raw_timestamp else "missing-time"
+        fingerprint = hashlib.sha256(
+            f"{org}\n{identity_time}\n{instance or ''}\n{level}\n{message}".encode()
+        ).hexdigest()
         envelope = EventEnvelope.from_log(app_name, timestamp, level, message, instance)
         if observability.insert_log(
             workspace_id,
@@ -69,16 +80,42 @@ def _persist_logs(workspace_id, app_name, payload):
             fingerprint,
             instance=instance,
             raw_json=envelope.to_dict(),
+            org=org,
         ):
             persisted += 1
-        if redis.available:
-            try:
-                latest = redis.get(f"bugle:logs:{workspace_id}:{app_name}") or []
-                latest = [envelope.to_dict(), *latest][:100]
-                redis.set(f"bugle:logs:{workspace_id}:{app_name}", latest, ttl=60)
-            except RedisUnavailable:
-                pass
+    if persisted:
+        _queue_live_summary(workspace_id, org, app_name)
     return persisted
+
+
+def _queue_live_summary(workspace_id, org, app_name):
+    """Queue a fresh diagnosis on log updates, with a brief per-app cooldown."""
+    if not redis.available:
+        return
+    key = f"bugle:auto-summary:{workspace_id}:{org}:{app_name}"
+    cooldown_key = f"bugle:auto-summary-cooldown:{workspace_id}:{org}:{app_name}"
+    job_id = str(uuid.uuid4())
+    try:
+        if redis.set(cooldown_key, job_id, ttl=10, only_if_absent=True) != "OK":
+            return
+        if redis.set(key, job_id, ttl=180, only_if_absent=True) != "OK":
+            return
+        job = {
+            "jobId": job_id,
+            "kind": "summary",
+            "workspaceId": workspace_id,
+            "org": org,
+            "app": app_name,
+            "trigger": "logs",
+        }
+        redis.set_job(job_id, {"status": "queued", "workspaceId": workspace_id, "org": org, "app": app_name})
+        redis.push("bugle:chat:queue", job)
+        notify_job_queued()
+    except RedisUnavailable:
+        try:
+            redis.release_lock(key, job_id)
+        except RedisUnavailable:
+            pass
 
 
 def _sync_workspace(workspace_id, org):
@@ -101,7 +138,7 @@ def _sync_workspace(workspace_id, org):
             org=org,
         )
         if status == 200:
-            _persist_logs(workspace_id, app_name, payload)
+            _persist_logs(workspace_id, org, app_name, payload)
 
 
 def poll_fly_once():
@@ -119,41 +156,129 @@ def poll_fly_once():
 
 
 def _read_claude_answer(prompt):
-    result = call_claude(prompt, target="local", timeout=120)
+    # Respect BUGGLE_CLAUDE_TARGET so production can use the configured remote
+    # executor instead of assuming a Claude CLI exists inside the Fly image.
+    result = call_claude(prompt, timeout=120)
     text = result.get("result", "")
     if not isinstance(text, str):
         text = json.dumps(text, ensure_ascii=False)
     return text.strip()
 
 
-def _summary_result(answer):
-    decoder = json.JSONDecoder()
-    for index, char in enumerate(answer):
-        if char != "{":
-            continue
+def _diagnose_app(prompt):
+    """Send current logs and telemetry context to the remote Buggle diagnoser."""
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("diagnosis input is empty")
+    if len(prompt) > 60_000:
+        raise ValueError("diagnosis input exceeds the endpoint's 60000 character limit")
+    try:
+        response = requests.post(
+            BUGGLE_DIAGNOSER_URL,
+            json={"text": prompt},
+            timeout=(5, 120),
+        )
+    except requests.RequestException as exc:
+        raise ClaudeCallError("Buggle diagnoser request failed") from exc
+    if response.status_code != 200:
+        detail = ""
         try:
-            value, _end = decoder.raw_decode(answer[index:])
-        except json.JSONDecodeError:
-            continue
-        if isinstance(value, dict) and "whatHappened" in value and "fix" in value:
-            return str(value["whatHappened"])[:4000], str(value["fix"])[:4000]
-    return "Claude did not return the required summary fields.", "Refresh the summary after checking the available logs and request data."
+            value = response.json()
+            detail = str(value.get("error") or value.get("detail") or "") if isinstance(value, dict) else ""
+        except ValueError:
+            detail = response.text[:500]
+        raise ClaudeCallError(f"Buggle diagnoser returned HTTP {response.status_code}: {detail[:500]}")
+    try:
+        result = response.json()
+    except ValueError as exc:
+        raise ClaudeCallError("Buggle diagnoser returned invalid JSON") from exc
+    if not isinstance(result, dict):
+        raise ClaudeCallError("Buggle diagnoser returned an invalid response")
+
+    health = result.get("health", "unknown")
+    if (
+        not isinstance(health, str)
+        or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,31}", health.strip())
+    ):
+        health = "unknown"
+    else:
+        health = health.strip().lower()
+    summary = result.get("summary", "")
+    if not isinstance(summary, str):
+        summary = ""
+    summary = summary.strip() or "The diagnoser returned no summary."
+    title = ""
+    issues = result.get("issues", [])
+    if not isinstance(issues, list):
+        issues = []
+    issue_lines = []
+    for issue in issues[:20]:
+        if isinstance(issue, str) and issue.strip():
+            issue_text = issue.strip()
+            issue_lines.append(issue_text)
+            if not title:
+                title = issue_text
+        elif isinstance(issue, dict):
+            label = (
+                issue.get("title") or issue.get("name") or issue.get("summary")
+                or issue.get("message") or issue.get("description")
+            )
+            if isinstance(label, str) and label.strip():
+                issue_text = label.strip()
+                issue_lines.append(issue_text)
+                if not title:
+                    title = issue_text
+            else:
+                issue_lines.append(json.dumps(issue, ensure_ascii=False)[:500])
+    if not title:
+        title = summary.splitlines()[0].strip()
+    if len(title) > 160:
+        title = title[:157].rstrip(" .") + "..."
+    what_happened = f"Health: {health.lower()}. {summary}"
+    if issue_lines:
+        what_happened += " Issues: " + "; ".join(issue_lines)
+
+    solution = result.get("solution", {})
+    if not isinstance(solution, dict):
+        solution = {}
+    steps = solution.get("steps", [])
+    if not isinstance(steps, list):
+        steps = []
+    fix_lines = []
+    for step in steps[:20]:
+        if isinstance(step, str) and step.strip():
+            fix_lines.append(step.strip())
+        elif isinstance(step, dict):
+            step_text = step.get("description") or step.get("title") or step.get("text")
+            if isinstance(step_text, str) and step_text.strip():
+                fix_lines.append(step_text.strip())
+    fix_lines = [f"{index}. {step}" for index, step in enumerate(fix_lines, 1)]
+    prevention = solution.get("prevention", "")
+    if isinstance(prevention, str) and prevention.strip():
+        fix_lines.append("Prevention: " + prevention.strip())
+    fix = "\n".join(fix_lines) or "No specific fix was identified from the available evidence."
+    return health, title or "Issue summary", what_happened[:4000], fix[:4000]
 
 
 def process_job(job):
     job_id = job["jobId"]
     workspace_id = job["workspaceId"]
     app_name = job["app"]
-    redis.set_job(job_id, {"status": "running", "workspaceId": workspace_id, "app": app_name})
+    redis.set_job(job_id, {"status": "running", "workspaceId": workspace_id, "org": job.get("org"), "app": app_name})
     if job["kind"] == "chat":
-        prompt = build_context(workspace_id, app_name, question=job["question"])
+        prompt = build_context(
+            workspace_id, app_name, question=job["question"], org=job.get("org")
+        )
         prompt += "\n\nAnswer the user's question clearly and stay within the evidence in this context."
     else:
-        prompt = build_context(workspace_id, app_name)
-        prompt += "\n\nReturn only JSON with string fields whatHappened and fix. Keep both short and ground them in the supplied context."
+        prompt = build_context(workspace_id, app_name, org=job.get("org"))
+        prompt += (
+            "\n\nDiagnose this app from the supplied context. Return JSON with "
+            "health, summary, issues, and solution (steps and prevention). Use "
+            "health=unknown when evidence is insufficient. Do not invent causes or fixes."
+        )
     try:
-        answer = _read_claude_answer(prompt)
         if job["kind"] == "chat":
+            answer = _read_claude_answer(prompt)
             observability.add_chat_message(
                 workspace_id,
                 app_name,
@@ -162,72 +287,69 @@ def process_job(job):
                 question_hash=job.get("questionHash"),
                 job_id=job_id,
             )
-            if job.get("questionHash"):
-                redis.set(
-                    f"bugle:chat-cache:{workspace_id}:{app_name}:{job['questionHash']}",
-                    answer,
-                    ttl=600,
-                )
             status = {"status": "completed", "workspaceId": workspace_id, "app": app_name, "answer": answer}
         else:
-            what_happened, fix = _summary_result(answer)
-            saved = observability.save_summary(workspace_id, app_name, what_happened, fix)
-            redis.set(f"bugle:summary:{workspace_id}:{app_name}", saved, ttl=120)
-            status = {"status": "completed", "workspaceId": workspace_id, "app": app_name, **saved}
+            health, title, what_happened, fix = _diagnose_app(prompt)
+            org = job.get("org")
+            saved = observability.save_summary(
+                workspace_id, app_name, what_happened, fix, org=org,
+                health=health, title=title,
+            )
+            status = {"status": "completed", "workspaceId": workspace_id, "org": org, "app": app_name, **saved}
     except (ClaudeCallError, TimeoutError, OSError, ValueError):
         status = {"status": "failed", "workspaceId": workspace_id, "app": app_name, "error": "Claude could not complete this job."}
     except Exception:
         status = {"status": "failed", "workspaceId": workspace_id, "app": app_name, "error": "The job could not be completed."}
+    finally:
+        if job.get("trigger") == "logs" and job.get("org"):
+            try:
+                redis.release_lock(
+                    f"bugle:auto-summary:{workspace_id}:{job['org']}:{app_name}",
+                    job_id,
+                )
+            except RedisUnavailable:
+                pass
     redis.set_job(job_id, status)
     return status
 
 
 def _job_worker(app):
     while True:
-        job = None
-        try:
-            job = redis.pop_oldest("bugle:chat:queue")
-        except RedisUnavailable:
-            time.sleep(2)
-        if job is None:
-            time.sleep(0.5)
-            continue
-        try:
-            with app.app_context():
-                process_job(job)
-        except Exception:
+        # Upstash REST has no blocking list pop; wait for local enqueue signals
+        # and check Redis once a minute only as crash recovery.
+        _JOB_WAKE.wait(timeout=60)
+        _JOB_WAKE.clear()
+        while True:
             try:
-                redis.set_job(job["jobId"], {"status": "failed", "workspaceId": job.get("workspaceId"), "error": "The job could not be completed."})
+                job = redis.pop_oldest("bugle:chat:queue")
             except RedisUnavailable:
-                pass
-        finally:
+                break
+            if job is None:
+                break
             try:
-                from database import db
-                db.session.remove()
+                with app.app_context():
+                    process_job(job)
             except Exception:
-                pass
+                try:
+                    redis.set_job(job["jobId"], {"status": "failed", "workspaceId": job.get("workspaceId"), "error": "The job could not be completed."})
+                except RedisUnavailable:
+                    pass
+            finally:
+                try:
+                    from database import db
+                    db.session.remove()
+                except Exception:
+                    pass
 
 
 def _log_poller(app):
     while True:
-        lock_value = str(uuid.uuid4())
-        acquired = False
         try:
-            if redis.available:
-                acquired = redis.set("bugle:poller:lock", lock_value, ttl=15, only_if_absent=True) == "OK"
-            else:
-                acquired = True
-            if acquired:
-                with app.app_context():
-                    poll_fly_once()
+            with app.app_context():
+                poll_fly_once()
         except Exception:
             app.logger.exception("Fly log poll failed")
         finally:
-            if acquired and redis.available:
-                try:
-                    redis.release_lock("bugle:poller:lock", lock_value)
-                except RedisUnavailable:
-                    pass
             try:
                 from database import db
                 db.session.remove()
@@ -259,6 +381,7 @@ def start_background_workers(app):
         if marker in _STARTED:
             return
         _STARTED.add(marker)
+        _JOB_WAKE.set()
     for target, name in (
         (_job_worker, "bugle-claude-worker"),
         (_log_poller, "bugle-fly-log-poller"),

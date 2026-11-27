@@ -78,9 +78,9 @@ def list_app_snapshots(workspace_id, app_name=None):
     return output
 
 
-def insert_log(workspace_id, app_name, timestamp, level, message, fingerprint, instance=None, raw_json=None):
+def insert_log(workspace_id, app_name, timestamp, level, message, fingerprint, instance=None, raw_json=None, org=None):
     row = LogEntry.query.filter_by(
-        workspace_id=workspace_id, app_name=app_name, fingerprint=fingerprint
+        workspace_id=workspace_id, app_name=app_name, org=org, fingerprint=fingerprint
     ).first()
     if row:
         return False
@@ -89,6 +89,7 @@ def insert_log(workspace_id, app_name, timestamp, level, message, fingerprint, i
             id=str(uuid.uuid4()),
             workspace_id=workspace_id,
             app_name=app_name,
+            org=org,
             instance=instance,
             timestamp=timestamp,
             level=level,
@@ -119,8 +120,11 @@ def recent_logs(workspace_id, app_name, instance=None, limit=200):
     ]
 
 
-def latest_logs(workspace_id, app_name, limit=100):
-    rows = LogEntry.query.filter_by(workspace_id=workspace_id, app_name=app_name).order_by(
+def latest_logs(workspace_id, app_name, limit=100, org=None):
+    query = LogEntry.query.filter_by(workspace_id=workspace_id, app_name=app_name)
+    if org is not None:
+        query = query.filter_by(org=org)
+    rows = query.order_by(
         LogEntry.timestamp.desc()
     ).limit(limit).all()
     return [
@@ -134,11 +138,17 @@ def latest_logs(workspace_id, app_name, limit=100):
     ]
 
 
-def save_summary(workspace_id, app_name, what_happened, fix):
+def save_summary(
+    workspace_id, app_name, what_happened, fix, org=None, health="unknown",
+    title="Issue summary",
+):
     row = Summary(
         id=str(uuid.uuid4()),
         workspace_id=workspace_id,
         app_name=app_name,
+        org=org,
+        health=health,
+        title=title[:160] or "Issue summary",
         what_happened=what_happened,
         fix=fix,
         created_at=time.time(),
@@ -151,16 +161,27 @@ def save_summary(workspace_id, app_name, what_happened, fix):
 def summary_dict(row):
     return {
         "app": row.app_name,
+        "health": row.health or "unknown",
+        "title": row.title or "Issue summary",
         "whatHappened": row.what_happened,
         "fix": row.fix,
         "createdAt": row.created_at,
     }
 
 
-def latest_summary(workspace_id, app_name):
-    return Summary.query.filter_by(workspace_id=workspace_id, app_name=app_name).order_by(
-        Summary.created_at.desc()
-    ).first()
+def latest_summary(workspace_id, app_name, org=None):
+    query = Summary.query.filter_by(workspace_id=workspace_id, app_name=app_name)
+    if org is not None:
+        query = query.filter_by(org=org)
+    return query.order_by(Summary.created_at.desc()).first()
+
+
+def summary_history(workspace_id, app_name, org=None, limit=50):
+    query = Summary.query.filter_by(workspace_id=workspace_id, app_name=app_name)
+    if org is not None:
+        query = query.filter_by(org=org)
+    rows = query.order_by(Summary.created_at.desc()).limit(limit).all()
+    return [summary_dict(row) for row in rows]
 
 
 def add_chat_message(workspace_id, app_name, role, content, question_hash=None, job_id=None):

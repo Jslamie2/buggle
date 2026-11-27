@@ -4,6 +4,8 @@ import re
 import time
 
 from repositories import observability, telemetry
+from database import db
+from models import WorkspaceActiveFlyOrganization
 
 SYSTEM_PROMPT = """You are Bugle, a Fly.io operations assistant. Answer only from the context below. Be concise, state uncertainty, and do not invent incidents or repository details. Never expose credentials or secrets. For fixes, suggest safe review steps; do not claim to have changed code or deployed anything."""
 ERROR_LEVELS = {"error", "err", "fatal", "critical", "panic"}
@@ -36,17 +38,20 @@ def _build_prompt(sections):
     return "\n\n".join(f"## {title}\n{_json(value)}" for title, value in ordered)
 
 
-def build_context(workspace_id, app_name, question="", repo_file_provider=None, token_budget=10_000):
+def build_context(workspace_id, app_name, question="", repo_file_provider=None, token_budget=10_000, org=None):
     now = time.time()
+    if org is None:
+        active_org = db.session.get(WorkspaceActiveFlyOrganization, workspace_id)
+        org = active_org.org if active_org else None
     snapshots = observability.list_app_snapshots(workspace_id, app_name)
     snapshot = snapshots[0] if snapshots else {"name": app_name, "machines": []}
     hits = {
-        "last_60_seconds": telemetry.hit_aggregates(workspace_id, app_name, now - 60),
-        "last_hour": telemetry.hit_aggregates(workspace_id, app_name, now - 3600),
+        "last_60_seconds": telemetry.hit_aggregates(workspace_id, app_name, now - 60, org=org),
+        "last_hour": telemetry.hit_aggregates(workspace_id, app_name, now - 3600, org=org),
     }
-    logs = observability.latest_logs(workspace_id, app_name, limit=160)
+    logs = observability.latest_logs(workspace_id, app_name, limit=160, org=org)
     logs.sort(key=lambda item: (not _is_error(item), -float(item.get("timestamp", 0) or 0)))
-    summary_row = observability.latest_summary(workspace_id, app_name)
+    summary_row = observability.latest_summary(workspace_id, app_name, org=org)
     summary = None
     if summary_row and now - summary_row.created_at < 3600:
         summary = observability.summary_dict(summary_row)

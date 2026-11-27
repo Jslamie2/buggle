@@ -268,7 +268,9 @@ def _context_counts():
     status, apps, detail = fly_app_names(g.workspace_id, org)
     if status != 200:
         return None, error_json(detail, status)
-    counts, recent = telemetry_repo.get_workspace_hits(g.workspace_id, time.time() - 60)
+    counts, recent = telemetry_repo.get_workspace_hits(
+        g.workspace_id, time.time() - 60, apps=apps, org=org
+    )
     return {
         "apps": apps,
         "counts": {name: counts.get(name, 0) for name in apps},
