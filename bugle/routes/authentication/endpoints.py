@@ -3,6 +3,7 @@ import hashlib
 import re
 import secrets
 import time
+from urllib.parse import urlencode
 from flask import (
     Blueprint,
     g,
@@ -11,15 +12,14 @@ from flask import (
     render_template,
     request,
     session,
-    url_for,
 )
 from werkzeug.security import check_password_hash, generate_password_hash
 from config import (
     DEFAULT_APPS,
     DEFAULT_ORG,
     EMAIL_VERIFICATION,
+    FRONTEND_URL,
     MAIL_FROM,
-    PUBLIC_URL,
     SMTP_HOST,
 )
 from bugle.services import (
@@ -38,24 +38,29 @@ bp = Blueprint("auth", __name__)
 
 @bp.get("/")
 def index():
-    if not g.user:
-        return render_template("status.html")
-    org = connected_org(g.workspace_id) if g.workspace_id else None
-    if not org:
-        return redirect(url_for("auth.setup"))
-    return render_template(
-        "index.html", apps=[], org=org, mode="account", role=g.workspace_role
-    )
+    return render_template("index.html")
 
 
 @bp.get("/status")
 def status_page():
-    return render_template("status.html")
+    return jsonify({"ok": True, "service": "Buggle API"})
 
 
 @bp.get("/setup")
 def setup():
-    return render_template("setup.html")
+    if FRONTEND_URL:
+        return redirect(FRONTEND_URL)
+    return jsonify({"error": "frontend is hosted separately; set BUGLE_FRONTEND_URL"}), 503
+
+
+def _redirect_frontend_action(path):
+    if not FRONTEND_URL:
+        return jsonify({"error": "frontend is hosted separately; set BUGLE_FRONTEND_URL"}), 503
+    token = request.args.get("token", "")
+    target = f"{FRONTEND_URL}/{path}"
+    if token:
+        target = f"{target}?{urlencode({'token': token})}"
+    return redirect(target)
 
 
 @bp.get("/api/health")
@@ -217,7 +222,7 @@ def auth_magic_link_request():
         return jsonify({"error": "No account with that email. Sign up first."}), 404
     if not user["email_verified"]:
         return jsonify({"error": "verify your email before using a magic link"}), 403
-    if not (PUBLIC_URL and SMTP_HOST and MAIL_FROM):
+    if not (FRONTEND_URL and SMTP_HOST and MAIL_FROM):
         return jsonify({"error": "magic link email is not configured"}), 503
     try:
         send_auth_link(user, "magic")
@@ -228,9 +233,7 @@ def auth_magic_link_request():
 
 @bp.get("/magic-link")
 def magic_link_page():
-    return render_template(
-        "action.html", action="magic", token=request.args.get("token", "")
-    )
+    return _redirect_frontend_action("magic-link")
 
 
 @bp.post("/api/auth/magic-link/verify")
@@ -266,9 +269,7 @@ def auth_resend():
 
 @bp.get("/verify")
 def verify_page():
-    return render_template(
-        "action.html", action="verify", token=request.args.get("token", "")
-    )
+    return _redirect_frontend_action("verify")
 
 
 @bp.post("/api/auth/verify")
@@ -303,9 +304,7 @@ def auth_forgot():
 
 @bp.get("/reset-password")
 def reset_password_page():
-    return render_template(
-        "action.html", action="reset", token=request.args.get("token", "")
-    )
+    return _redirect_frontend_action("reset-password")
 
 
 @bp.post("/api/auth/reset-password")

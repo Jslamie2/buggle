@@ -52,9 +52,13 @@ unavailable. On the Sprite, run the WSGI service on port 8080:
 .venv/bin/gunicorn --bind 0.0.0.0:${PORT:-8080} --workers 2 app:app
 ```
 
-Configure SMTP (`BUGLE_EMAIL_VERIFICATION=true`, `BUGLE_PUBLIC_URL`,
-`BUGLE_SMTP_HOST`, and `BUGLE_MAIL_FROM`) before enabling signup verification.
-Keep `BUGLE_SESSION_SECRET` and `BUGLE_ENCRYPTION_KEY` stable across restarts.
+The Flask service is API-only; the browser frontend is hosted separately. Set
+`BUGLE_FRONTEND_URL` to that frontend origin so `/` and `/setup` redirect there
+and email actions link to its `/verify`, `/magic-link`, `/reset-password`, and
+`/invite` routes. Configure SMTP (`BUGLE_EMAIL_VERIFICATION=true`,
+`BUGLE_FRONTEND_URL`, `BUGLE_SMTP_HOST`, and `BUGLE_MAIL_FROM`) before enabling
+signup verification. Keep `BUGLE_SESSION_SECRET` and `BUGLE_ENCRYPTION_KEY`
+stable across restarts.
 
 ## SDK ingestion
 

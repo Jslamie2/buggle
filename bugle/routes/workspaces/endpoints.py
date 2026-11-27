@@ -2,8 +2,9 @@
 import re
 import secrets
 import time
-from flask import Blueprint, g, jsonify, render_template, request, session, url_for
-from config import MAIL_FROM, PUBLIC_URL, SMTP_HOST
+from urllib.parse import urlencode
+from flask import Blueprint, g, jsonify, redirect, request, session
+from config import FRONTEND_URL, MAIL_FROM, SMTP_HOST
 from bugle.services import send_email
 
 
@@ -79,14 +80,14 @@ def invite_to_workspace(workspace_id):
     existing = auth_repo.get_user_by_email(email)
     if existing and workspace_repo.workspace_role(workspace_id, existing["id"]):
         return jsonify({"error": "that user is already a workspace member"}), 409
-    if not (PUBLIC_URL and SMTP_HOST and MAIL_FROM):
+    if not (FRONTEND_URL and SMTP_HOST and MAIL_FROM):
         return jsonify({"error": "email delivery is not configured"}), 503
     token = secrets.token_urlsafe(40)
     workspace_repo.create_workspace_invite(
         workspace_id, email, invite_role, g.user["id"], token, time.time() + 7 * 86400
     )
     workspace = workspace_repo.get_workspace(workspace_id)
-    link = f"{PUBLIC_URL}{url_for('workspaces.invite_page',token=token)}"
+    link = f"{FRONTEND_URL}/invite?{urlencode({'token': token})}"
     try:
         send_email(
             email,
@@ -124,9 +125,11 @@ def my_workspace_invitations():
 
 @bp.get("/invite")
 def invite_page():
-    return render_template(
-        "action.html", action="invite", token=request.args.get("token", "")
-    )
+    if not FRONTEND_URL:
+        return jsonify({"error": "frontend is hosted separately; set BUGLE_FRONTEND_URL"}), 503
+    token = request.args.get("token", "")
+    suffix = f"?{urlencode({'token': token})}" if token else ""
+    return redirect(f"{FRONTEND_URL}/invite{suffix}")
 
 
 @bp.post("/api/workspaces/accept-invite")

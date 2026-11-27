@@ -40,7 +40,7 @@ BUGLE_CORS_ORIGINS = [o.strip() for o in _get("BUGLE_CORS_ORIGINS").split(",") i
 # "*" in BUGLE_CORS_ORIGINS allows any origin. Cross-site cookies need
 # BUGLE_COOKIE_SAMESITE=None (which browsers only honour with BUGLE_COOKIE_SECURE=true).
 COOKIE_SAMESITE = _get("BUGLE_COOKIE_SAMESITE", "Lax").capitalize()
-PUBLIC_URL = _get("BUGLE_PUBLIC_URL").rstrip("/")
+FRONTEND_URL = _get("BUGLE_FRONTEND_URL").rstrip("/")
 EMAIL_VERIFICATION = _get("BUGLE_EMAIL_VERIFICATION", "false").lower() in ("1", "true", "yes")
 SMTP_HOST = _get("BUGLE_SMTP_HOST")
 SMTP_PORT = int(_get("BUGLE_SMTP_PORT", "587"))
@@ -55,7 +55,7 @@ if len(SESSION_SECRET) < 32:
     raise RuntimeError("BUGLE_SESSION_SECRET must be at least 32 characters.")
 if not ENCRYPTION_KEY:
     raise RuntimeError("BUGLE_ENCRYPTION_KEY is required. Generate one with Fernet.generate_key().")
-if EMAIL_VERIFICATION and not (PUBLIC_URL and SMTP_HOST and MAIL_FROM):
-    raise RuntimeError("Email verification requires BUGLE_PUBLIC_URL, BUGLE_SMTP_HOST, and BUGLE_MAIL_FROM.")
+if EMAIL_VERIFICATION and not (FRONTEND_URL and SMTP_HOST and MAIL_FROM):
+    raise RuntimeError("Email verification requires BUGLE_FRONTEND_URL, BUGLE_SMTP_HOST, and BUGLE_MAIL_FROM.")
 if BUGGLE_CLAUDE_TARGET not in {"local", "sprite"}:
     raise RuntimeError("BUGGLE_CLAUDE_TARGET must be 'local' or 'sprite'.")

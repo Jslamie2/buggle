@@ -33,7 +33,7 @@ from bugle.routes import (
 
 
 def create_app(test_config=None):
-    app = Flask(__name__, template_folder="templates")
+    app = Flask(__name__)
     if NEON_DATABASE_URL:
         database_uri = NEON_DATABASE_URL.replace("postgres://", "postgresql+psycopg://", 1)
         if database_uri.startswith("postgresql://"):
@@ -109,6 +109,7 @@ def create_app(test_config=None):
 
         public_paths = {
             "/setup",
+            "/status",
             "/api/health",
             "/api/auth/signup",
             "/api/auth/login",

@@ -7,18 +7,18 @@ import smtplib
 import time
 from concurrent.futures import ThreadPoolExecutor
 from email.message import EmailMessage
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 import requests
-from flask import g, jsonify, request, session, url_for
+from flask import g, jsonify, request, session
 
 from config import (
     APPS_TTL,
     DEFAULT_APPS,
     DEFAULT_ORG,
     EMAIL_VERIFICATION,
+    FRONTEND_URL,
     MAIL_FROM,
-    PUBLIC_URL,
     SMTP_HOST,
     SMTP_PASSWORD,
     SMTP_PORT,
@@ -96,15 +96,13 @@ def create_session_for(user_id):
 
 
 def send_auth_link(user, kind):
+    if not FRONTEND_URL:
+        raise RuntimeError("BUGLE_FRONTEND_URL is required to create frontend auth links")
     raw_token = secrets.token_urlsafe(40)
     ttl = 24 * 3600 if kind == "verify" else (900 if kind == "magic" else 3600)
     auth_repo.create_auth_token(user["id"], kind, raw_token, time.time() + ttl)
-    route = (
-        "verify"
-        if kind == "verify"
-        else ("magic_link_page" if kind == "magic" else "reset_password_page")
-    )
-    link = f"{PUBLIC_URL}{url_for(f'auth.{route}', token=raw_token)}"
+    route = {"verify": "verify", "magic": "magic-link", "reset": "reset-password"}[kind]
+    link = f"{FRONTEND_URL}/{route}?{urlencode({'token': raw_token})}"
     if kind == "verify":
         send_email(
             user["email"],
