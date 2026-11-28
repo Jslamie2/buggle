@@ -68,6 +68,10 @@ def init_db():
             connection.execute(
                 text("ALTER TABLE hits ADD COLUMN fingerprint_scope VARCHAR(16) NOT NULL DEFAULT 'request'")
             )
+        if "traffic_type" not in hit_columns:
+            connection.execute(
+                text("ALTER TABLE hits ADD COLUMN traffic_type VARCHAR(16) NOT NULL DEFAULT ''")
+            )
         if "org" not in workspace_hit_columns:
             connection.execute(
                 text("ALTER TABLE workspace_hits ADD COLUMN org VARCHAR")
@@ -87,6 +91,10 @@ def init_db():
         if "fingerprint_scope" not in workspace_hit_columns:
             connection.execute(
                 text("ALTER TABLE workspace_hits ADD COLUMN fingerprint_scope VARCHAR(16) NOT NULL DEFAULT 'request'")
+            )
+        if "traffic_type" not in workspace_hit_columns:
+            connection.execute(
+                text("ALTER TABLE workspace_hits ADD COLUMN traffic_type VARCHAR(16) NOT NULL DEFAULT ''")
             )
         if "org" not in log_columns:
             connection.execute(text("ALTER TABLE logs ADD COLUMN org VARCHAR"))
@@ -192,6 +200,7 @@ def _migrate_legacy_user_data():
                         request_id=old.request_id,
                         user_fingerprint=old.user_fingerprint,
                         fingerprint_scope=old.fingerprint_scope,
+                        traffic_type=old.traffic_type,
                         status=old.status,
                         duration_ms=old.duration_ms,
                         at=old.at,

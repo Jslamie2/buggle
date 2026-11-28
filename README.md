@@ -79,19 +79,20 @@ SDK transport errors do not change the monitored app's response. Hits include
 an endpoint route label, a unique request ID, and a 64-character hexadecimal
 fingerprint with a scope. The scope is `user` for an app-scoped pseudonymous
 identity and `request` for a one-request fallback. Bugle deduplicates repeated
-request IDs when storing hits and uses distinct fingerprints for organic user
-rates. In a rolling minute, `user` counts distinct non-browser fingerprints
-(a `user` scope counts that person once; a `request` scope counts that single
-request), `browser` counts internal safe-method reads, and `total` counts
-distinct request IDs. A retried request ID is stored once. The SDK never derives
-identity from IP or user-agent data; fingerprints are telemetry labels only and
-are not authentication credentials. Older SDKs that omit the fields receive a
-generated request ID and request-scoped fingerprint. Browser classification is
-limited to `GET`/`HEAD` requests on known polling routes (`/api/apps`,
-`/api/hits`, `/api/health`, `/api/summary`, `/api/summary/*`, `/api/logs/*`,
-`/api/chat/*`, and `/api/blogger/drafts`); other requests stay organic by
-default. Use `total - browser` for organic request volume and `user` for
-distinct callers.
+request IDs when storing hits and uses only `user`-scope fingerprints for the
+distinct-user rate. Request-scope fingerprints are never counted as users. In
+a rolling minute, `organic` is request volume (`total - browser`), `browser`
+counts browser/realtime calls, `total` counts distinct request IDs, and
+`unique_users` counts distinct non-browser user-scope fingerprints. The legacy
+`user` rate aliases `unique_users`. A retried request ID is stored once. The
+SDK never derives identity from IP or user-agent data; fingerprints are
+telemetry labels only, not authentication credentials. Older SDKs that omit
+`traffic_type` use a conservative fallback: `/socket.io` requests of any
+method and known safe-method polling reads are classified as browser traffic.
+New SDK clients can explicitly set `traffic_type: "browser"` for standard or
+custom realtime/polling endpoints; `traffic_type: "user"` explicitly marks an
+organic request and overrides that fallback. Flask apps can label custom
+polling routes with `request.environ["bugle.traffic_type"] = "browser"`.
 
 The SDKs live in a separate project, `../bugle-sdk` (Python in `python/`,
 Express middleware in `typescript/`). See its README for bundling and local
@@ -172,9 +173,9 @@ require an owner/admin.
 | `GET /api/traffic` and `/api/traffic/<app>` | Fly traffic totals and time series |
 | `GET /api/logs/<app>` | Recent persisted app logs |
 | `POST /api/restart/<app>/<machine>` | Restart a machine (requires Fly write access) |
-| `GET /api/hits` | Org-scoped events and rolling rates. `user` counts distinct organic fingerprints, `browser` counts internal safe-method reads, and `total` counts distinct request IDs; recent hit data includes endpoint, request ID, fingerprint, and scope |
+| `GET /api/hits` | Org-scoped SDK events and rolling app/machine rates with `organic`, `browser`, `total`, and distinct-user (`unique_users`, legacy alias `user`) counts |
 | `GET /api/installations` | List apps and whether each has received SDK hits in the last 24h |
-| `POST /api/hit` | Store an SDK event and return its endpoint, request ID, fingerprint, and scope; requires a Fly identity token (`Authorization: Bearer`), or `X-Buggle-Key` if the optional fallback is set |
+| `POST /api/hit` | Store an SDK event and return its endpoint, request ID, fingerprint, scope, and traffic type; requires a Fly identity token (`Authorization: Bearer`), or `X-Buggle-Key` if the optional fallback is set |
 | `GET /api/summary?app=<app>` | Return the latest saved summary |
 | `GET /api/summary/history?app=<app>` | Return up to 50 timestamped summaries and fixes, newest first |
 | `GET /api/blogger/drafts?app=<app>` | Return up to 50 private Blogger agent decisions/drafts, newest first |

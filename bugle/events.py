@@ -32,6 +32,7 @@ class EventEnvelope:
                 "request_id": event.get("request_id", ""),
                 "user_fingerprint": event.get("user_fingerprint"),
                 "fingerprint_scope": event.get("fingerprint_scope", "request"),
+                "traffic_type": event.get("traffic_type", ""),
                 "status": int(event.get("status", 0) or 0),
                 "duration_ms": int(event.get("duration_ms", 0) or 0),
             },

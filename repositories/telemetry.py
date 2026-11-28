@@ -26,6 +26,7 @@ def add_workspace_hit(workspace_id, event):
         "request_id": event["request_id"],
         "user_fingerprint": event.get("user_fingerprint"),
         "fingerprint_scope": event["fingerprint_scope"],
+        "traffic_type": event.get("traffic_type", ""),
         "status": event["status"],
         "duration_ms": event["duration_ms"],
         "at": event["at"],
@@ -77,6 +78,7 @@ def get_workspace_hits(workspace_id, since, apps=None, org=None):
             "request_id": r.request_id,
             "user_fingerprint": r.user_fingerprint,
             "fingerprint_scope": r.fingerprint_scope,
+            "traffic_type": r.traffic_type,
             "status": r.status,
             "duration_ms": r.duration_ms,
             "at": r.at,
@@ -87,15 +89,14 @@ def get_workspace_hits(workspace_id, since, apps=None, org=None):
 
 
 def get_workspace_request_rates(workspace_id, since, apps=None, org=None):
-    """Return organic fingerprint counts, internal browser calls, and total hits."""
+    """Return organic/browser/total request counts and stable unique users."""
     model = Hit if db.engine.dialect.name == "postgresql" else WorkspaceHit
     if apps is not None and not apps:
         return {"apps": {}, "machines": {}}
 
-    # Classify safe-method calls to known internal dashboard read APIs as
-    # browser traffic. Mutating/click-triggered requests remain organic, even
-    # when they share a path prefix with polling endpoints. Unknown paths are
-    # organic by default.
+    # Respect explicit SDK/app labels first. For older events without a label,
+    # classify standard Socket.IO traffic and known safe-method dashboard reads
+    # as browser traffic. Explicit "user" overrides these fallback heuristics.
     internal_routes = (
         "/api/apps",
         "/api/hits",
@@ -107,24 +108,39 @@ def get_workspace_request_rates(workspace_id, since, apps=None, org=None):
         "/api/chat/<job_id>",
         "/api/blogger/drafts",
     )
-    browser_poll = or_(
+    known_browser_poll = or_(
         model.path.in_(internal_routes),
         model.path.like("/api/logs/%"),
         model.path.like("/api/summary/%"),
         model.path.like("/api/chat/%"),
         model.endpoint.in_(internal_routes),
     )
-    browser_poll = browser_poll & model.method.in_(("GET", "HEAD"))
+    socket_io_traffic = or_(
+        model.path == "/socket.io",
+        model.path.like("/socket.io/%"),
+        model.endpoint == "/socket.io",
+        model.endpoint.like("/socket.io/%"),
+    )
+    unlabeled = or_(model.traffic_type == "", model.traffic_type.is_(None))
+    browser_poll = or_(
+        model.traffic_type == "browser",
+        and_(unlabeled, socket_io_traffic),
+        and_(unlabeled, known_browser_poll, model.method.in_(("GET", "HEAD"))),
+    )
     request_key = case(
         (and_(model.request_id.isnot(None), model.request_id != ""), model.request_id),
         else_=cast(model.id, String),
     )
     fingerprint_key = case(
         (
-            and_(model.user_fingerprint.isnot(None), model.user_fingerprint != ""),
+            and_(
+                model.fingerprint_scope == "user",
+                model.user_fingerprint.isnot(None),
+                model.user_fingerprint != "",
+            ),
             model.user_fingerprint,
         ),
-        else_=cast(model.id, String),
+        else_=None,
     )
 
     def counts_for(group_columns):
@@ -140,17 +156,25 @@ def get_workspace_request_rates(workspace_id, since, apps=None, org=None):
             query = query.filter(model.app.in_(apps))
         return query.group_by(*group_columns).all()
 
+    def rate_values(user_count, browser_count, total_count):
+        organic_count = max(0, int(total_count) - int(browser_count))
+        unique_users = int(user_count)
+        return {
+            # Keep `user` for compatibility; it means distinct stable callers.
+            "user": unique_users,
+            "unique_users": unique_users,
+            "organic": organic_count,
+            "browser": int(browser_count),
+            "total": int(total_count),
+        }
+
     app_rates = {
-        app: {"user": int(user), "browser": int(browser), "total": int(total)}
+        app: rate_values(user, browser, total)
         for app, user, browser, total in counts_for([model.app])
     }
     machine_rates = {}
     for app, machine, user, browser, total in counts_for([model.app, model.machine]):
-        machine_rates.setdefault(app, {})[machine] = {
-            "user": int(user),
-            "browser": int(browser),
-            "total": int(total),
-        }
+        machine_rates.setdefault(app, {})[machine] = rate_values(user, browser, total)
     return {"apps": app_rates, "machines": machine_rates}
 
 
@@ -195,6 +219,7 @@ def get_hits(user_id, since):
                 "request_id": r.request_id,
                 "user_fingerprint": r.user_fingerprint,
                 "fingerprint_scope": r.fingerprint_scope,
+                "traffic_type": r.traffic_type,
                 "status": r.status,
                 "duration_ms": r.duration_ms,
                 "at": r.at,

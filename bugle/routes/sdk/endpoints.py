@@ -181,6 +181,11 @@ def hit():
     else:
         endpoint = endpoint.strip()
 
+    raw_traffic_type = body.get("traffic_type", "")
+    if raw_traffic_type not in (None, "", "browser", "user"):
+        return jsonify({"error": "traffic_type must be 'browser', 'user', or empty"}), 400
+    traffic_type = raw_traffic_type or ""
+
     event = {
         "app": app_name,
         "org": org,
@@ -191,6 +196,7 @@ def hit():
         "request_id": request_id,
         "user_fingerprint": user_fingerprint,
         "fingerprint_scope": fingerprint_scope,
+        "traffic_type": traffic_type,
         "status": status,
         "duration_ms": duration,
         "at": time.time(),
@@ -211,6 +217,7 @@ def hit():
             for key in (
                 "app", "org", "machine", "method", "path", "endpoint",
                 "request_id", "user_fingerprint", "fingerprint_scope",
+                "traffic_type",
                 "status", "duration_ms", "at",
             )
         },
@@ -233,8 +240,15 @@ def hits():
     rates = telemetry.get_workspace_request_rates(
         g.workspace_id, since, apps=apps, org=org
     )
+    empty_rate = {
+        "user": 0,
+        "unique_users": 0,
+        "organic": 0,
+        "browser": 0,
+        "total": 0,
+    }
     request_rates = {
-        name: rates["apps"].get(name, {"user": 0, "browser": 0, "total": 0})
+        name: rates["apps"].get(name, empty_rate)
         for name in apps
     }
     machine_rates = {name: rates["machines"].get(name, {}) for name in apps}
