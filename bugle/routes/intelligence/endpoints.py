@@ -1,8 +1,7 @@
-"""Asynchronous Claude chat and cached summary API."""
+"""Asynchronous chat jobs and database-backed summary history."""
 import hashlib
 import time
 import uuid
-import time
 
 from flask import Blueprint, g, jsonify, request
 

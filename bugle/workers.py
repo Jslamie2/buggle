@@ -206,7 +206,8 @@ def _diagnose_app(prompt):
     if not isinstance(summary, str):
         summary = ""
     summary = summary.strip() or "The diagnoser returned no summary."
-    title = ""
+    title = result.get("summary_label", "")
+    title = title.strip() if isinstance(title, str) else ""
     issues = result.get("issues", [])
     if not isinstance(issues, list):
         issues = []

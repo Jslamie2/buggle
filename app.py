@@ -224,7 +224,19 @@ def create_app(test_config=None):
 
 
 app = create_app()
-app.wsgi_app = BugleMiddleware(app.wsgi_app)
+_app_wsgi = app.wsgi_app
+_bugle_sdk_wsgi = BugleMiddleware(_app_wsgi)
+
+
+def _skip_bugle_ingestion_wsgi(environ, start_response):
+    # The published SDK currently reports every path, including its own ingest
+    # endpoint. Keep Bugle's telemetry receiver out of that loop.
+    if environ.get("PATH_INFO") == "/api/hit":
+        return _app_wsgi(environ, start_response)
+    return _bugle_sdk_wsgi(environ, start_response)
+
+
+app.wsgi_app = _skip_bugle_ingestion_wsgi
 
 if __name__ == "__main__":
     from config import PORT
