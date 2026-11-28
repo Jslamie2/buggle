@@ -26,7 +26,10 @@ the database; the summary endpoint reads the latest saved result directly.
 
 The backend calls the Blogger agent once per minute per app and organization
 with recent redacted logs (up to 60,000 characters) and a concise diagnosis
-(up to 500 characters). Read its saved results from
+(up to 500 characters). Its scheduled calls also include organization-scoped
+request rates (`user`, `browser`, `total`) plus status and latency aggregates
+for the last minute and hour. The Diagnoser receives those same telemetry
+signals alongside logs in its app context. Read saved Blogger results from
 `GET /api/blogger/drafts?app=<app-name>`, which returns
 `{ app, drafts: [{ id, app, createdAt, result }] }` (up to 50, newest first).
 `result` preserves the Blogger agent's JSON, including fields such as
@@ -35,6 +38,24 @@ when present; a false/missing `blogworthy` or missing `post` means there is no
 draft to present. These are private pending drafts, not published blog posts.
 Refresh the endpoint about once per minute. Do not assume every response has
 the same keys; the agent can return non-blogworthy decisions or error details.
+
+## Agent chat API
+
+Use `GET /api/agents` to populate the agent selector; it returns
+`{ agents: ["diagnoser", "blogger"] }`.
+Send each message to `POST /api/agents/chat` with
+`{ agent, app, message, history }`, where `history` is an optional array of up
+to 6 recent `{ role: "user" | "assistant", content }` turns. The backend adds
+the selected app's current logs and request signals before calling the chosen
+agent. Responses have the shape `{ agent, app, reply }`, where `reply` is the
+agent's JSON response (for example, a diagnosis object or a Blogger decision / draft).
+Keep the returned `reply` in chat history as assistant content so the next turn
+has context; these agent chat turns are held by the client and are not stored
+by this endpoint. The request requires the signed-in dashboard session and its
+`X-CSRF-Token`; oversized messages (>2,000 characters), missing apps in a
+multi-app workspace, and unavailable agent services return errors. Calls are
+synchronous and may take up to 120 seconds; keep a loading state visible and
+allow that request timeout on the client.
 
 `browser` counts only safe-method (`GET`/`HEAD`) dashboard polling and async
 status reads currently served by `/api/apps`, `/api/hits`, `/api/health`,

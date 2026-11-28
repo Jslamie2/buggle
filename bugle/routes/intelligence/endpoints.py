@@ -1,17 +1,24 @@
 """Asynchronous chat jobs and database-backed summary history."""
 import hashlib
+import json
 import time
 import uuid
 
 from flask import Blueprint, g, jsonify, request
+import requests
 
+from bugle.context_builder import build_context
 from bugle.integrations.redis_rest import RedisUnavailable, redis
 from repositories import blogger as blogger_repo
 from repositories import observability
 from bugle.services import connected_org
 from bugle.workers import notify_job_queued
+from config import BUGGLE_BLOGGER_URL, BUGGLE_DIAGNOSER_URL
 
 bp = Blueprint("intelligence", __name__)
+
+AGENT_CHAT_MAX_MESSAGE_CHARS = 2000
+AGENT_CHAT_MAX_HISTORY_MESSAGES = 6
 
 
 def _select_app(app_name):
@@ -33,6 +40,86 @@ def _enqueue(kind, app_name, **fields):
     redis.push("bugle:chat:queue", job)
     notify_job_queued()
     return job_id
+
+
+def _agent_chat_history(value):
+    if not isinstance(value, list):
+        return []
+    turns = []
+    for item in value[-AGENT_CHAT_MAX_HISTORY_MESSAGES:]:
+        if not isinstance(item, dict) or item.get("role") not in {"user", "assistant"}:
+            continue
+        content = item.get("content", "")
+        if isinstance(content, (dict, list)):
+            content = json.dumps(content, ensure_ascii=False)
+        if isinstance(content, str) and content.strip():
+            turns.append(f"{item['role']}: {content.strip()[:1500]}")
+    return turns
+
+
+@bp.get("/api/agents")
+def agent_list():
+    return jsonify({"agents": ["diagnoser", "blogger"]})
+
+
+@bp.post("/api/agents/chat")
+def agent_chat():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"error": "body must be JSON"}), 400
+
+    agent = str(body.get("agent", "")).strip().lower()
+    if agent not in {"diagnoser", "blogger"}:
+        return jsonify({"error": "agent must be 'diagnoser' or 'blogger'"}), 400
+    message = body.get("message")
+    if not isinstance(message, str) or not message.strip():
+        return jsonify({"error": "message is required"}), 400
+    message = message.strip()
+    if len(message) > AGENT_CHAT_MAX_MESSAGE_CHARS:
+        return jsonify({"error": "message exceeds 2000 characters"}), 400
+
+    app_name, error = _select_app(str(body.get("app", "")).strip())
+    if error:
+        return error
+
+    org = connected_org(g.workspace_id)
+    history = _agent_chat_history(body.get("history"))
+    question = "\n".join([*history, f"user: {message}"])
+    try:
+        text = build_context(g.workspace_id, app_name, question=question, org=org)
+    except (ValueError, RuntimeError):
+        return jsonify({"error": "could not assemble app context"}), 503
+
+    if agent == "diagnoser":
+        url = BUGGLE_DIAGNOSER_URL
+        payload = {"text": text}
+        timeout = (5, 120)
+    else:
+        url = BUGGLE_BLOGGER_URL
+        payload = {"text": text}
+        latest = observability.latest_summary(g.workspace_id, app_name, org=org)
+        if latest:
+            diagnosis = f"Health: {latest.health or 'unknown'}. {latest.title}: {latest.what_happened}"
+            payload["diagnosis"] = diagnosis[:500]
+        timeout = (5, 60)
+
+    try:
+        response = requests.post(url, json=payload, timeout=timeout)
+    except requests.RequestException:
+        return jsonify({"error": f"{agent} agent is unavailable"}), 502
+    try:
+        result = response.json()
+    except ValueError:
+        result = {"raw": response.text[:5000]}
+    if not isinstance(result, dict):
+        result = {"raw": result}
+    if not response.ok:
+        return jsonify({
+            "error": f"{agent} agent request failed",
+            "upstreamStatus": response.status_code,
+            "detail": result,
+        }), 502
+    return jsonify({"agent": agent, "app": app_name, "reply": result})
 
 
 @bp.post("/api/chat")

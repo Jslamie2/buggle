@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 import requests
+from flask import current_app
 
 from claude_call import ClaudeCallError, call_claude
 from bugle.context_builder import build_context
@@ -18,6 +19,7 @@ from bugle.services import FLY_API, MACHINES_API, fly_app_names, fly_get, get_ma
 from config import BUGGLE_BLOGGER_URL, BUGGLE_DIAGNOSER_URL, DEFAULT_ORG, PROM_METRIC
 from repositories import blogger as blogger_repo
 from repositories import fly_connections, observability
+from repositories import telemetry
 
 _LOG_SECRET = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+|((?:api[_-]?key|token|password|secret)\s*[:=]\s*)[^\s,;]+")
 _STARTED = set()
@@ -140,9 +142,32 @@ def _call_blogger(app, workspace_id, org, app_name):
             logs = observability.latest_logs(
                 workspace_id, app_name, limit=100, org=org
             )
-            text = _blogger_text(logs)
-            if not text.strip():
+            now = time.time()
+            rate_data = telemetry.get_workspace_request_rates(
+                workspace_id, now - 60, apps=[app_name], org=org
+            )
+            signals = {
+                "requests_per_minute": rate_data["apps"].get(
+                    app_name, {"user": 0, "browser": 0, "total": 0}
+                ),
+                "last_60_seconds": telemetry.hit_aggregates(
+                    workspace_id, app_name, now - 60, org=org
+                ),
+                "last_hour": telemetry.hit_aggregates(
+                    workspace_id, app_name, now - 3600, org=org
+                ),
+            }
+            log_text = _blogger_text(logs)
+            has_signals = any(
+                signals[window]["count"]
+                for window in ("last_60_seconds", "last_hour")
+            ) or signals["requests_per_minute"]["total"] > 0
+            if not log_text.strip() and not has_signals:
                 return
+            signal_text = json.dumps(signals, ensure_ascii=False, separators=(",", ":"))
+            prefix = f"Request signals:\n{signal_text}\n\nRecent logs:\n"
+            log_budget = max(0, 60_000 - len(prefix))
+            text = prefix + log_text[-log_budget:] if log_budget else prefix[:60_000]
             body = {"text": text}
             summary = observability.latest_summary(workspace_id, app_name, org=org)
             if summary:
@@ -180,6 +205,24 @@ def _call_blogger(app, workspace_id, org, app_name):
                 result = {"requestError": str(exc)[:500]}
 
             blogger_repo.save_result(workspace_id, org, app_name, result)
+            post = result.get("post")
+            if result.get("blogworthy") is True and post:
+                post_title = post.get("title") if isinstance(post, dict) else None
+                app.logger.info(
+                    "Blogger agent produced a post draft for app=%s org=%s title=%s state=%s",
+                    app_name,
+                    org,
+                    post_title or "untitled",
+                    result.get("state", "unknown"),
+                )
+            else:
+                app.logger.info(
+                    "Blogger agent returned no post draft for app=%s org=%s blogworthy=%s state=%s",
+                    app_name,
+                    org,
+                    result.get("blogworthy", "unknown"),
+                    result.get("state", "unknown"),
+                )
     except Exception:
         app.logger.exception("Blogger agent call failed for %s", app_name)
     finally:
@@ -382,6 +425,15 @@ def process_job(job):
             saved = observability.save_summary(
                 workspace_id, app_name, what_happened, fix, org=org,
                 health=health, title=title, diagnosis=diagnosis,
+            )
+            incident = diagnosis.get("incident") if isinstance(diagnosis, dict) else None
+            current_app.logger.info(
+                "Diagnosis saved for app=%s org=%s health=%s title=%s incident_id=%s",
+                app_name,
+                org,
+                health,
+                title,
+                incident.get("id", "unknown") if isinstance(incident, dict) else "none",
             )
             status = {"status": "completed", "workspaceId": workspace_id, "org": org, "app": app_name, **saved}
     except (ClaudeCallError, TimeoutError, OSError, ValueError):

@@ -49,6 +49,12 @@ def build_context(workspace_id, app_name, question="", repo_file_provider=None, 
         "last_60_seconds": telemetry.hit_aggregates(workspace_id, app_name, now - 60, org=org),
         "last_hour": telemetry.hit_aggregates(workspace_id, app_name, now - 3600, org=org),
     }
+    rates = telemetry.get_workspace_request_rates(
+        workspace_id, now - 60, apps=[app_name], org=org
+    )
+    hits["requests_per_minute"] = rates["apps"].get(
+        app_name, {"user": 0, "browser": 0, "total": 0}
+    )
     logs = observability.latest_logs(workspace_id, app_name, limit=160, org=org)
     logs.sort(key=lambda item: (not _is_error(item), -float(item.get("timestamp", 0) or 0)))
     summary_row = observability.latest_summary(workspace_id, app_name, org=org)

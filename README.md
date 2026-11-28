@@ -163,6 +163,8 @@ require an owner/admin.
 | `GET /api/summary/history?app=<app>` | Return up to 50 timestamped summaries and fixes, newest first |
 | `GET /api/blogger/drafts?app=<app>` | Return up to 50 private Blogger agent decisions/drafts, newest first |
 | `POST /api/summary/refresh` | Queue a summary job; returns `202` and `jobId` |
+| `GET /api/agents` | List the available `diagnoser` and `blogger` agents |
+| `POST /api/agents/chat` | Send `{agent, app, message, history?}` with app logs/signals as context; returns the selected agent's JSON reply |
 | `POST /api/chat` | Queue `{app, question}`; returns `202` and `jobId` |
 | `GET /api/chat/<jobId>` | Read queued/running/completed/failed job status |
 | `GET /api/fixes` | List fix proposals in the active workspace |
