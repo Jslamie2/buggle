@@ -27,9 +27,6 @@ from .base import _commit
 def init_db():
     """Create mapped tables, add old account columns, and copy legacy user data."""
     db.create_all()
-    for table in db.metadata.sorted_tables:
-        for index in table.indexes:
-            index.create(bind=db.engine, checkfirst=True)
     inspector = inspect(db.engine)
     user_columns = {item["name"] for item in inspector.get_columns("users")}
     hit_columns = {item["name"] for item in inspector.get_columns("hits")}
@@ -55,9 +52,41 @@ def init_db():
             connection.execute(text("ALTER TABLE hits ADD COLUMN workspace_id VARCHAR"))
         if "org" not in hit_columns:
             connection.execute(text("ALTER TABLE hits ADD COLUMN org VARCHAR"))
+        if "endpoint" not in hit_columns:
+            connection.execute(
+                text("ALTER TABLE hits ADD COLUMN endpoint VARCHAR(512) NOT NULL DEFAULT ''")
+            )
+        if "request_id" not in hit_columns:
+            connection.execute(
+                text("ALTER TABLE hits ADD COLUMN request_id VARCHAR(64) NOT NULL DEFAULT ''")
+            )
+        if "user_fingerprint" not in hit_columns:
+            connection.execute(
+                text("ALTER TABLE hits ADD COLUMN user_fingerprint VARCHAR(128)")
+            )
+        if "fingerprint_scope" not in hit_columns:
+            connection.execute(
+                text("ALTER TABLE hits ADD COLUMN fingerprint_scope VARCHAR(16) NOT NULL DEFAULT 'request'")
+            )
         if "org" not in workspace_hit_columns:
             connection.execute(
                 text("ALTER TABLE workspace_hits ADD COLUMN org VARCHAR")
+            )
+        if "endpoint" not in workspace_hit_columns:
+            connection.execute(
+                text("ALTER TABLE workspace_hits ADD COLUMN endpoint VARCHAR(512) NOT NULL DEFAULT ''")
+            )
+        if "request_id" not in workspace_hit_columns:
+            connection.execute(
+                text("ALTER TABLE workspace_hits ADD COLUMN request_id VARCHAR(64) NOT NULL DEFAULT ''")
+            )
+        if "user_fingerprint" not in workspace_hit_columns:
+            connection.execute(
+                text("ALTER TABLE workspace_hits ADD COLUMN user_fingerprint VARCHAR(128)")
+            )
+        if "fingerprint_scope" not in workspace_hit_columns:
+            connection.execute(
+                text("ALTER TABLE workspace_hits ADD COLUMN fingerprint_scope VARCHAR(16) NOT NULL DEFAULT 'request'")
             )
         if "org" not in log_columns:
             connection.execute(text("ALTER TABLE logs ADD COLUMN org VARCHAR"))
@@ -78,6 +107,11 @@ def init_db():
         # so the shared global ingestion key does not require an account row.
         if db.engine.dialect.name == "postgresql":
             connection.execute(text("ALTER TABLE hits ALTER COLUMN user_id DROP NOT NULL"))
+    # Create indexes after additive column migrations because old hit tables
+    # may not have the newly introduced endpoint/request identity columns yet.
+    for table in db.metadata.sorted_tables:
+        for index in table.indexes:
+            index.create(bind=db.engine, checkfirst=True)
     for user in User.query.all():
         _ensure_personal_workspace(user.id, user.email)
     _migrate_legacy_user_data()
@@ -154,6 +188,10 @@ def _migrate_legacy_user_data():
                         machine=old.machine,
                         method=old.method,
                         path=old.path,
+                        endpoint=old.endpoint,
+                        request_id=old.request_id,
+                        user_fingerprint=old.user_fingerprint,
+                        fingerprint_scope=old.fingerprint_scope,
                         status=old.status,
                         duration_ms=old.duration_ms,
                         at=old.at,

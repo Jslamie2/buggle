@@ -1,5 +1,5 @@
 """Request event persistence and bounded history queries."""
-from sqlalchemy import case, func, or_
+from sqlalchemy import String, and_, case, cast, func, or_
 from database import db
 from models import Hit, WorkspaceHit
 from .base import _commit
@@ -7,6 +7,14 @@ from .base import _commit
 
 def add_workspace_hit(workspace_id, event):
     model = Hit if db.engine.dialect.name == "postgresql" else WorkspaceHit
+    existing = model.query.filter_by(
+        workspace_id=workspace_id,
+        org=event.get("org"),
+        app=event["app"],
+        request_id=event["request_id"],
+    ).first()
+    if existing:
+        return False
     payload = {
         "workspace_id": workspace_id,
         "org": event.get("org"),
@@ -14,6 +22,10 @@ def add_workspace_hit(workspace_id, event):
         "machine": event["machine"],
         "method": event["method"],
         "path": event["path"],
+        "endpoint": event["endpoint"],
+        "request_id": event["request_id"],
+        "user_fingerprint": event.get("user_fingerprint"),
+        "fingerprint_scope": event["fingerprint_scope"],
         "status": event["status"],
         "duration_ms": event["duration_ms"],
         "at": event["at"],
@@ -30,11 +42,18 @@ def add_workspace_hit(workspace_id, event):
         db.session.delete(row)
     if excess:
         _commit()
+    return True
 
 
 def get_workspace_hits(workspace_id, since, apps=None, org=None):
     model = Hit if db.engine.dialect.name == "postgresql" else WorkspaceHit
-    counts_query = db.session.query(model.app, func.count(model.id)).filter(
+    request_key = case(
+        (and_(model.request_id.isnot(None), model.request_id != ""), model.request_id),
+        else_=cast(model.id, String),
+    )
+    counts_query = db.session.query(
+        model.app, func.count(func.distinct(request_key))
+    ).filter(
         model.workspace_id == workspace_id, model.at >= since
     )
     recent_query = model.query.filter_by(workspace_id=workspace_id)
@@ -54,6 +73,10 @@ def get_workspace_hits(workspace_id, since, apps=None, org=None):
             "machine": r.machine,
             "method": r.method,
             "path": r.path,
+            "endpoint": r.endpoint,
+            "request_id": r.request_id,
+            "user_fingerprint": r.user_fingerprint,
+            "fingerprint_scope": r.fingerprint_scope,
             "status": r.status,
             "duration_ms": r.duration_ms,
             "at": r.at,
@@ -64,58 +87,70 @@ def get_workspace_hits(workspace_id, since, apps=None, org=None):
 
 
 def get_workspace_request_rates(workspace_id, since, apps=None, org=None):
-    """Return rolling app and machine request counts split by dashboard polling."""
+    """Return organic fingerprint counts, internal browser calls, and total hits."""
     model = Hit if db.engine.dialect.name == "postgresql" else WorkspaceHit
     if apps is not None and not apps:
         return {"apps": {}, "machines": {}}
 
-    # Classify only safe-method calls to known dashboard polling/read APIs as
-    # browser traffic. Mutating requests (including login, chat submissions,
-    # and other click-triggered API actions) are organic user traffic even when
-    # their path shares a polling endpoint prefix. Unknown app paths also stay
-    # organic by default. This is intentionally path/method based so existing
-    # hit rows need no request-type schema migration.
+    # Classify safe-method calls to known internal dashboard read APIs as
+    # browser traffic. Mutating/click-triggered requests remain organic, even
+    # when they share a path prefix with polling endpoints. Unknown paths are
+    # organic by default.
+    internal_routes = (
+        "/api/apps",
+        "/api/hits",
+        "/api/health",
+        "/api/summary",
+        "/api/summary/<path_app>",
+        "/api/summary/history",
+        "/api/logs/<app_name>",
+        "/api/chat/<job_id>",
+        "/api/blogger/drafts",
+    )
     browser_poll = or_(
-        model.path.in_(
-            (
-                "/api/apps",
-                "/api/hits",
-                "/api/health",
-                "/api/summary",
-                "/api/blogger/drafts",
-            )
-        ),
+        model.path.in_(internal_routes),
         model.path.like("/api/logs/%"),
         model.path.like("/api/summary/%"),
         model.path.like("/api/chat/%"),
+        model.endpoint.in_(internal_routes),
     )
     browser_poll = browser_poll & model.method.in_(("GET", "HEAD"))
-    browser_count = func.coalesce(
-        func.sum(case((browser_poll, 1), else_=0)), 0
+    request_key = case(
+        (and_(model.request_id.isnot(None), model.request_id != ""), model.request_id),
+        else_=cast(model.id, String),
     )
-    query = db.session.query(
-        model.app,
-        model.machine,
-        func.count(model.id),
-        browser_count,
-    ).filter(model.workspace_id == workspace_id, model.at >= since)
-    if org is not None:
-        query = query.filter(model.org == org)
-    if apps is not None:
-        query = query.filter(model.app.in_(apps))
+    fingerprint_key = case(
+        (
+            and_(model.user_fingerprint.isnot(None), model.user_fingerprint != ""),
+            model.user_fingerprint,
+        ),
+        else_=cast(model.id, String),
+    )
 
-    app_rates = {}
+    def counts_for(group_columns):
+        query = db.session.query(
+            *group_columns,
+            func.count(func.distinct(case((~browser_poll, fingerprint_key), else_=None))),
+            func.count(func.distinct(case((browser_poll, request_key), else_=None))),
+            func.count(func.distinct(request_key)),
+        ).filter(model.workspace_id == workspace_id, model.at >= since)
+        if org is not None:
+            query = query.filter(model.org == org)
+        if apps is not None:
+            query = query.filter(model.app.in_(apps))
+        return query.group_by(*group_columns).all()
+
+    app_rates = {
+        app: {"user": int(user), "browser": int(browser), "total": int(total)}
+        for app, user, browser, total in counts_for([model.app])
+    }
     machine_rates = {}
-    for app, machine, total, browser in query.group_by(model.app, model.machine).all():
+    for app, machine, user, browser, total in counts_for([model.app, model.machine]):
         machine_rates.setdefault(app, {})[machine] = {
-            "user": int(total - browser),
+            "user": int(user),
             "browser": int(browser),
             "total": int(total),
         }
-        app_rate = app_rates.setdefault(app, {"user": 0, "browser": 0, "total": 0})
-        app_rate["user"] += int(total - browser)
-        app_rate["browser"] += int(browser)
-        app_rate["total"] += int(total)
     return {"apps": app_rates, "machines": machine_rates}
 
 
@@ -156,6 +191,10 @@ def get_hits(user_id, since):
                 "machine": r.machine,
                 "method": r.method,
                 "path": r.path,
+                "endpoint": r.endpoint,
+                "request_id": r.request_id,
+                "user_fingerprint": r.user_fingerprint,
+                "fingerprint_scope": r.fingerprint_scope,
                 "status": r.status,
                 "duration_ms": r.duration_ms,
                 "at": r.at,

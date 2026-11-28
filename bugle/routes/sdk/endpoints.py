@@ -1,4 +1,6 @@
 """Fly-identity SDK ingestion and dashboard hit aggregation endpoints."""
+import hashlib
+import re
 import secrets
 import time
 
@@ -93,7 +95,7 @@ def _resolve_hit_source(body):
                 jsonify({"error": "app is not in an active Bugle organization"}),
                 404,
             )
-        machine = identity["machine"] or str(body.get("machine", ""))
+        machine = identity["machine"] or ""
         return identity["app"], machine, identity["org"], workspace_ids, None
 
     supplied = request.headers.get("X-Buggle-Key", "")
@@ -136,24 +138,83 @@ def hit():
         return jsonify({"error": "status and duration_ms must be integers"}), 400
     if not 0 <= status <= 599:
         return jsonify({"error": "status must be between 0 and 599"}), 400
+    raw_request_id = body.get("request_id")
+    if raw_request_id is None or raw_request_id == "":
+        request_id = secrets.token_urlsafe(24)
+    elif (
+        not isinstance(raw_request_id, str)
+        or not raw_request_id.strip()
+        or len(raw_request_id) > 64
+        or any(ord(char) < 32 for char in raw_request_id)
+    ):
+        return jsonify({"error": "request_id must be a non-empty string of at most 64 characters"}), 400
+    else:
+        request_id = raw_request_id.strip()
+
+    raw_scope = body.get("fingerprint_scope")
+    raw_fingerprint = body.get("user_fingerprint")
+    if raw_scope is None and raw_fingerprint is None:
+        # Compatibility for old SDK clients: identify this event only, never a user.
+        user_fingerprint = hashlib.sha256(
+            f"request:{app_name}:{request_id}".encode("utf-8")
+        ).hexdigest()
+        fingerprint_scope = "request"
+    else:
+        if not isinstance(raw_scope, str) or raw_scope not in {"user", "request"}:
+            return jsonify({"error": "fingerprint_scope must be 'user' or 'request'"}), 400
+        if not isinstance(raw_fingerprint, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", raw_fingerprint):
+            return jsonify({"error": "user_fingerprint must be a 64-character hexadecimal value"}), 400
+        user_fingerprint = raw_fingerprint.lower()
+        fingerprint_scope = raw_scope
+
+    path = body.get("path", "")
+    if not isinstance(path, str):
+        return jsonify({"error": "path must be a string"}), 400
+    path = path[:2048]
+    endpoint = body.get("endpoint")
+    if endpoint is None or endpoint == "":
+        endpoint = path[:512]
+    elif not isinstance(endpoint, str):
+        return jsonify({"error": "endpoint must be a string"}), 400
+    elif len(endpoint) > 512:
+        return jsonify({"error": "endpoint must be at most 512 characters"}), 400
+    else:
+        endpoint = endpoint.strip()
+
     event = {
         "app": app_name,
         "org": org,
         "machine": machine[:128],
         "method": str(body.get("method", ""))[:16],
-        "path": str(body.get("path", ""))[:2048],
+        "path": path,
+        "endpoint": endpoint,
+        "request_id": request_id,
+        "user_fingerprint": user_fingerprint,
+        "fingerprint_scope": fingerprint_scope,
         "status": status,
         "duration_ms": duration,
         "at": time.time(),
     }
     envelope = EventEnvelope.from_hit(event)
     event["envelope"] = envelope.to_dict()
+    stored = False
     try:
         for workspace_id in workspace_ids:
-            telemetry.add_workspace_hit(workspace_id, event)
+            stored = telemetry.add_workspace_hit(workspace_id, event) or stored
     except Exception:
         return jsonify({"error": "could not store hit"}), 500
-    return jsonify({"ok": True})
+    return jsonify({
+        "ok": True,
+        "duplicate": not stored,
+        "hit": {
+            key: event[key]
+            for key in (
+                "app", "org", "machine", "method", "path", "endpoint",
+                "request_id", "user_fingerprint", "fingerprint_scope",
+                "status", "duration_ms", "at",
+            )
+        },
+    })
 
 
 @bp.get("/api/hits")

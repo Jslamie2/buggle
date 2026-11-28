@@ -80,6 +80,10 @@ class Hit(db.Model):
     machine = db.Column(db.String, nullable=False, default="")
     method = db.Column(db.String, nullable=False, default="")
     path = db.Column(db.String, nullable=False, default="")
+    endpoint = db.Column(db.String, nullable=False, default="")
+    request_id = db.Column(db.String, nullable=False, default="")
+    user_fingerprint = db.Column(db.String(128), nullable=True)
+    fingerprint_scope = db.Column(db.String(16), nullable=False, default="request")
     status = db.Column(db.Integer, nullable=False, default=0)
     duration_ms = db.Column(db.Integer, nullable=False, default=0)
     at = db.Column(db.Float, nullable=False, index=True)
@@ -87,6 +91,7 @@ class Hit(db.Model):
         Index("hits_user_at", "user_id", "at"),
         Index("hits_user_app_at", "user_id", "app", "at"),
         Index("hits_workspace_app_at", "workspace_id", "app", "at"),
+        Index("hits_workspace_org_app_request", "workspace_id", "org", "app", "request_id"),
     )
 
 
@@ -405,12 +410,17 @@ class WorkspaceHit(db.Model):
     machine = db.Column(db.String, nullable=False, default="")
     method = db.Column(db.String, nullable=False, default="")
     path = db.Column(db.String, nullable=False, default="")
+    endpoint = db.Column(db.String, nullable=False, default="")
+    request_id = db.Column(db.String, nullable=False, default="")
+    user_fingerprint = db.Column(db.String(128), nullable=True)
+    fingerprint_scope = db.Column(db.String(16), nullable=False, default="request")
     status = db.Column(db.Integer, nullable=False, default=0)
     duration_ms = db.Column(db.Integer, nullable=False, default=0)
     at = db.Column(db.Float, nullable=False, index=True)
     __table_args__ = (
         Index("workspace_hits_at", "workspace_id", "at"),
         Index("workspace_hits_app_at", "workspace_id", "app", "at"),
+        Index("workspace_hits_org_app_request", "workspace_id", "org", "app", "request_id"),
     )
 
 

@@ -75,7 +75,23 @@ app synced. No key or per-app setting is needed in the monitored app.
 
 Hits are stored durably before the request succeeds. Request-rate endpoints
 aggregate from the database; they do not write duplicate counters to Redis.
-SDK transport errors do not change the monitored app's response.
+SDK transport errors do not change the monitored app's response. Hits include
+an endpoint route label, a unique request ID, and a 64-character hexadecimal
+fingerprint with a scope. The scope is `user` for an app-scoped pseudonymous
+identity and `request` for a one-request fallback. Bugle deduplicates repeated
+request IDs when storing hits and uses distinct fingerprints for organic user
+rates. In a rolling minute, `user` counts distinct non-browser fingerprints
+(a `user` scope counts that person once; a `request` scope counts that single
+request), `browser` counts internal safe-method reads, and `total` counts
+distinct request IDs. A retried request ID is stored once. The SDK never derives
+identity from IP or user-agent data; fingerprints are telemetry labels only and
+are not authentication credentials. Older SDKs that omit the fields receive a
+generated request ID and request-scoped fingerprint. Browser classification is
+limited to `GET`/`HEAD` requests on known polling routes (`/api/apps`,
+`/api/hits`, `/api/health`, `/api/summary`, `/api/summary/*`, `/api/logs/*`,
+`/api/chat/*`, and `/api/blogger/drafts`); other requests stay organic by
+default. Use `total - browser` for organic request volume and `user` for
+distinct callers.
 
 The SDKs live in a separate project, `../bugle-sdk` (Python in `python/`,
 Express middleware in `typescript/`). See its README for bundling and local
@@ -156,9 +172,9 @@ require an owner/admin.
 | `GET /api/traffic` and `/api/traffic/<app>` | Fly traffic totals and time series |
 | `GET /api/logs/<app>` | Recent persisted app logs |
 | `POST /api/restart/<app>/<machine>` | Restart a machine (requires Fly write access) |
-| `GET /api/hits` | Org-scoped workspace SDK events, `last_minute` totals, per-app `requests_per_minute` splits, and `machine_requests_per_minute` splits; each rate has `user`, `browser`, and `total` counts for the rolling last 60 seconds |
+| `GET /api/hits` | Org-scoped events and rolling rates. `user` counts distinct organic fingerprints, `browser` counts internal safe-method reads, and `total` counts distinct request IDs; recent hit data includes endpoint, request ID, fingerprint, and scope |
 | `GET /api/installations` | List apps and whether each has received SDK hits in the last 24h |
-| `POST /api/hit` | Store an SDK event; requires a Fly identity token (`Authorization: Bearer`), or `X-Buggle-Key` if the optional fallback is set |
+| `POST /api/hit` | Store an SDK event and return its endpoint, request ID, fingerprint, and scope; requires a Fly identity token (`Authorization: Bearer`), or `X-Buggle-Key` if the optional fallback is set |
 | `GET /api/summary?app=<app>` | Return the latest saved summary |
 | `GET /api/summary/history?app=<app>` | Return up to 50 timestamped summaries and fixes, newest first |
 | `GET /api/blogger/drafts?app=<app>` | Return up to 50 private Blogger agent decisions/drafts, newest first |
