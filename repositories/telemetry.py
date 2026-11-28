@@ -76,7 +76,15 @@ def get_workspace_request_rates(workspace_id, since, apps=None, org=None):
     # organic by default. This is intentionally path/method based so existing
     # hit rows need no request-type schema migration.
     browser_poll = or_(
-        model.path.in_(("/api/apps", "/api/hits", "/api/health", "/api/summary")),
+        model.path.in_(
+            (
+                "/api/apps",
+                "/api/hits",
+                "/api/health",
+                "/api/summary",
+                "/api/blogger/drafts",
+            )
+        ),
         model.path.like("/api/logs/%"),
         model.path.like("/api/summary/%"),
         model.path.like("/api/chat/%"),

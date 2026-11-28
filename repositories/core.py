@@ -71,6 +71,8 @@ def init_db():
             connection.execute(
                 text("ALTER TABLE summaries ADD COLUMN title VARCHAR(160) NOT NULL DEFAULT 'Issue summary'")
             )
+        if "diagnosis" not in summary_columns:
+            connection.execute(text("ALTER TABLE summaries ADD COLUMN diagnosis JSON"))
         # Older SQLite schemas retain their original NOT NULL user_id and use
         # workspace_hits for workspace events. PostgreSQL can safely loosen it
         # so the shared global ingestion key does not require an account row.

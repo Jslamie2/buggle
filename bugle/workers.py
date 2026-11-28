@@ -6,6 +6,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 import requests
 
@@ -14,13 +15,18 @@ from bugle.context_builder import build_context
 from bugle.events import EventEnvelope
 from bugle.integrations.redis_rest import RedisUnavailable, redis
 from bugle.services import FLY_API, MACHINES_API, fly_app_names, fly_get, get_machines
-from config import BUGGLE_DIAGNOSER_URL, DEFAULT_ORG, PROM_METRIC
+from config import BUGGLE_BLOGGER_URL, BUGGLE_DIAGNOSER_URL, DEFAULT_ORG, PROM_METRIC
+from repositories import blogger as blogger_repo
 from repositories import fly_connections, observability
 
 _LOG_SECRET = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+|((?:api[_-]?key|token|password|secret)\s*[:=]\s*)[^\s,;]+")
 _STARTED = set()
 _START_LOCK = threading.Lock()
 _JOB_WAKE = threading.Event()
+_BLOGGER_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bugle-blogger")
+_BLOGGER_LOCK = threading.Lock()
+_BLOGGER_LAST_CALL = {}
+_BLOGGER_IN_FLIGHT = set()
 
 
 def notify_job_queued():
@@ -118,7 +124,87 @@ def _queue_live_summary(workspace_id, org, app_name):
             pass
 
 
-def _sync_workspace(workspace_id, org):
+def _blogger_text(logs):
+    lines = []
+    for item in reversed(logs):
+        stamp = datetime.fromtimestamp(item["timestamp"], timezone.utc).isoformat()
+        instance = f" instance={item['instance']}" if item.get("instance") else ""
+        lines.append(f"{stamp} [{item['level']}]{instance} {item['message']}")
+    return "\n".join(lines)[-60_000:]
+
+
+def _call_blogger(app, workspace_id, org, app_name):
+    key = (workspace_id, org, app_name)
+    try:
+        with app.app_context():
+            logs = observability.latest_logs(
+                workspace_id, app_name, limit=100, org=org
+            )
+            text = _blogger_text(logs)
+            if not text.strip():
+                return
+            body = {"text": text}
+            summary = observability.latest_summary(workspace_id, app_name, org=org)
+            if summary:
+                diagnosis = summary.diagnosis or {}
+                severity = diagnosis.get("severity") if isinstance(diagnosis, dict) else None
+                diagnosis_text = " ".join(
+                    part.strip()
+                    for part in (
+                        f"Health: {summary.health or 'unknown'}.",
+                        f"Severity: {severity}." if isinstance(severity, str) and severity else "",
+                        f"{summary.title}: {summary.what_happened}",
+                    )
+                    if part.strip()
+                )
+                body["diagnosis"] = diagnosis_text[:500]
+
+            try:
+                response = requests.post(
+                    BUGGLE_BLOGGER_URL,
+                    json=body,
+                    timeout=(5, 60),
+                )
+                try:
+                    result = response.json()
+                except ValueError:
+                    result = {"raw": response.text[:5000]}
+                if not isinstance(result, dict):
+                    result = {"raw": json.dumps(result, ensure_ascii=False)[:5000]}
+                if not response.ok:
+                    result = {
+                        **result,
+                        "requestError": f"Blogger agent returned HTTP {response.status_code}",
+                    }
+            except requests.RequestException as exc:
+                result = {"requestError": str(exc)[:500]}
+
+            blogger_repo.save_result(workspace_id, org, app_name, result)
+    except Exception:
+        app.logger.exception("Blogger agent call failed for %s", app_name)
+    finally:
+        with _BLOGGER_LOCK:
+            _BLOGGER_IN_FLIGHT.discard(key)
+
+
+def _maybe_queue_blogger(app, workspace_id, org, app_name):
+    if app is None:
+        return
+    key = (workspace_id, org, app_name)
+    now = time.monotonic()
+    with _BLOGGER_LOCK:
+        if key in _BLOGGER_IN_FLIGHT or now - _BLOGGER_LAST_CALL.get(key, 0) < 60:
+            return
+        _BLOGGER_IN_FLIGHT.add(key)
+        _BLOGGER_LAST_CALL[key] = now
+    try:
+        _BLOGGER_EXECUTOR.submit(_call_blogger, app, workspace_id, org, app_name)
+    except RuntimeError:
+        with _BLOGGER_LOCK:
+            _BLOGGER_IN_FLIGHT.discard(key)
+
+
+def _sync_workspace(workspace_id, org, app=None):
     status, apps, _error = fly_app_names(workspace_id, org)
     if status != 200:
         return
@@ -139,9 +225,10 @@ def _sync_workspace(workspace_id, org):
         )
         if status == 200:
             _persist_logs(workspace_id, org, app_name, payload)
+            _maybe_queue_blogger(app, workspace_id, org, app_name)
 
 
-def poll_fly_once():
+def poll_fly_once(app=None):
     # Snapshots/log storage is workspace-scoped, so poll the currently selected
     # organization only. Each org is refreshed immediately by dashboard APIs
     # when selected; polling every saved token would mix same-named apps/logs.
@@ -152,7 +239,7 @@ def poll_fly_once():
     for workspace_id in workspace_ids:
         connection = fly_connections.get_workspace_connection(workspace_id)
         if connection:
-            _sync_workspace(workspace_id, connection["org"])
+            _sync_workspace(workspace_id, connection["org"], app=app)
 
 
 def _read_claude_answer(prompt):
@@ -257,7 +344,7 @@ def _diagnose_app(prompt):
     if isinstance(prevention, str) and prevention.strip():
         fix_lines.append("Prevention: " + prevention.strip())
     fix = "\n".join(fix_lines) or "No specific fix was identified from the available evidence."
-    return health, title or "Issue summary", what_happened[:4000], fix[:4000]
+    return health, title or "Issue summary", what_happened[:4000], fix[:4000], result
 
 
 def process_job(job):
@@ -290,11 +377,11 @@ def process_job(job):
             )
             status = {"status": "completed", "workspaceId": workspace_id, "app": app_name, "answer": answer}
         else:
-            health, title, what_happened, fix = _diagnose_app(prompt)
+            health, title, what_happened, fix, diagnosis = _diagnose_app(prompt)
             org = job.get("org")
             saved = observability.save_summary(
                 workspace_id, app_name, what_happened, fix, org=org,
-                health=health, title=title,
+                health=health, title=title, diagnosis=diagnosis,
             )
             status = {"status": "completed", "workspaceId": workspace_id, "org": org, "app": app_name, **saved}
     except (ClaudeCallError, TimeoutError, OSError, ValueError):
@@ -347,7 +434,7 @@ def _log_poller(app):
     while True:
         try:
             with app.app_context():
-                poll_fly_once()
+                poll_fly_once(app)
         except Exception:
             app.logger.exception("Fly log poll failed")
         finally:

@@ -3,7 +3,7 @@ import time
 import uuid
 
 from database import db
-from models import App, ChatMessage, FixProposal, Hit, LogEntry, Machine, Summary, UserSession, WorkspaceHit
+from models import App, BloggerDraft, ChatMessage, FixProposal, Hit, LogEntry, Machine, Summary, UserSession, WorkspaceHit
 from .base import _commit
 
 
@@ -140,7 +140,7 @@ def latest_logs(workspace_id, app_name, limit=100, org=None):
 
 def save_summary(
     workspace_id, app_name, what_happened, fix, org=None, health="unknown",
-    title="Issue summary",
+    title="Issue summary", diagnosis=None,
 ):
     row = Summary(
         id=str(uuid.uuid4()),
@@ -149,6 +149,7 @@ def save_summary(
         org=org,
         health=health,
         title=title[:160] or "Issue summary",
+        diagnosis=diagnosis,
         what_happened=what_happened,
         fix=fix,
         created_at=time.time(),
@@ -281,5 +282,6 @@ def purge_expired_data(now=None):
     WorkspaceHit.query.filter(WorkspaceHit.at < now - 30 * 86400).delete(synchronize_session=False)
     LogEntry.query.filter(LogEntry.timestamp < now - 7 * 86400).delete(synchronize_session=False)
     ChatMessage.query.filter(ChatMessage.created_at < now - 90 * 86400).delete(synchronize_session=False)
+    BloggerDraft.query.filter(BloggerDraft.created_at < now - 90 * 86400).delete(synchronize_session=False)
     UserSession.query.filter(UserSession.expires_at < now).delete(synchronize_session=False)
     _commit()

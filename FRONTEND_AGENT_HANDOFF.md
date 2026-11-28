@@ -22,9 +22,24 @@ per app and organization. Poll summary/history every few seconds so the card
 can display a new entry once its diagnosis completes. Every result is saved in
 the database; the summary endpoint reads the latest saved result directly.
 
+## Blogger agent results
+
+The backend calls the Blogger agent once per minute per app and organization
+with recent redacted logs (up to 60,000 characters) and a concise diagnosis
+(up to 500 characters). Read its saved results from
+`GET /api/blogger/drafts?app=<app-name>`, which returns
+`{ app, drafts: [{ id, app, createdAt, result }] }` (up to 50, newest first).
+`result` preserves the Blogger agent's JSON, including fields such as
+`blogworthy`, `verdict`, `state`, and `post`. Show draft state and post details
+when present; a false/missing `blogworthy` or missing `post` means there is no
+draft to present. These are private pending drafts, not published blog posts.
+Refresh the endpoint about once per minute. Do not assume every response has
+the same keys; the agent can return non-blogworthy decisions or error details.
+
 `browser` counts only safe-method (`GET`/`HEAD`) dashboard polling and async
 status reads currently served by `/api/apps`, `/api/hits`, `/api/health`,
-`/api/summary`, `/api/summary/*`, `/api/logs/*`, and `/api/chat/*`. Mutating
+`/api/summary`, `/api/summary/*`, `/api/logs/*`, `/api/chat/*`, and
+`/api/blogger/drafts`. Mutating
 requests such as `POST /api/auth/login`, chat submissions, and other
 click-triggered API actions count as `user`, even when they share a path prefix
 with a polling endpoint. Unknown app paths also default to `user`; the browser

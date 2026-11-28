@@ -108,6 +108,14 @@ organization. Summary and log
 records are organization-scoped. `GET /api/summary/history?app=<name>` returns
 the 50 newest summaries and fixes.
 
+Once per minute per app and organization, the background poller sends up to
+60,000 characters of recent redacted logs and a diagnosis capped at 500
+characters to `BUGGLE_BLOGGER_URL`, defaulting to
+`https://bugle-ban56.sprites.app/agent_blogger/draft`. The complete Blogger JSON
+response is stored as a private draft decision; it is not published to the
+public blog. `GET /api/blogger/drafts?app=<name>` returns the 50 newest results.
+Draft results are retained for 90 days.
+
 Chat still invokes Claude Code with the prompt on stdin, `shell=False`, and a
 120-second timeout. Set `BUGGLE_CLAUDE_TARGET=local` only when Claude Code and
 its credentials are installed in the same runtime as Flask. The `sprite`
@@ -153,6 +161,7 @@ require an owner/admin.
 | `POST /api/hit` | Store an SDK event; requires a Fly identity token (`Authorization: Bearer`), or `X-Buggle-Key` if the optional fallback is set |
 | `GET /api/summary?app=<app>` | Return the latest saved summary |
 | `GET /api/summary/history?app=<app>` | Return up to 50 timestamped summaries and fixes, newest first |
+| `GET /api/blogger/drafts?app=<app>` | Return up to 50 private Blogger agent decisions/drafts, newest first |
 | `POST /api/summary/refresh` | Queue a summary job; returns `202` and `jobId` |
 | `POST /api/chat` | Queue `{app, question}`; returns `202` and `jobId` |
 | `GET /api/chat/<jobId>` | Read queued/running/completed/failed job status |

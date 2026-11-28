@@ -25,6 +25,10 @@ BUGGLE_DIAGNOSER_URL = _get(
     "BUGGLE_DIAGNOSER_URL",
     "https://bugle-ban56.sprites.app/agents/buggle_diagnoser/diagnose",
 )
+BUGGLE_BLOGGER_URL = _get(
+    "BUGGLE_BLOGGER_URL",
+    "https://bugle-ban56.sprites.app/agent_blogger/draft",
+)
 MACHINES_CONNECTOR_ID = _get("BUGLE_MACHINES_CONNECTOR_ID", "bORX26Ihhx0MpA6T7QIuhA")
 LOGS_CONNECTOR_ID = _get("BUGLE_LOGS_CONNECTOR_ID", "iSXImytBY230gnLnu8TT9A")
 GITHUB_CONNECTOR_ID = _get("BUGLE_GITHUB_CONNECTOR_ID", "_agkxKYI6ykn2PfIf6n9Qg")

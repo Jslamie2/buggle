@@ -6,6 +6,7 @@ import uuid
 from flask import Blueprint, g, jsonify, request
 
 from bugle.integrations.redis_rest import RedisUnavailable, redis
+from repositories import blogger as blogger_repo
 from repositories import observability
 from bugle.services import connected_org
 from bugle.workers import notify_job_queued
@@ -108,6 +109,18 @@ def summary_history():
     return jsonify({
         "app": app_name,
         "history": observability.summary_history(g.workspace_id, app_name, org=org),
+    })
+
+
+@bp.get("/api/blogger/drafts")
+def blogger_drafts():
+    app_name, error = _select_app(request.args.get("app", "").strip())
+    if error:
+        return error
+    org = connected_org(g.workspace_id)
+    return jsonify({
+        "app": app_name,
+        "drafts": blogger_repo.list_results(g.workspace_id, org, app_name),
     })
 
 
