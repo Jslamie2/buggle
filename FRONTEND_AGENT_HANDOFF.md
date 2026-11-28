@@ -47,11 +47,15 @@ Send each message to `POST /api/agents/chat` with
 `{ agent, app, message, history }`, where `history` is an optional array of up
 to 6 recent `{ role: "user" | "assistant", content }` turns. The backend adds
 the selected app's current logs and request signals before calling the chosen
-agent. Responses have the shape `{ agent, app, reply }`, where `reply` is the
-agent's JSON response (for example, a diagnosis object or a Blogger decision / draft).
-Keep the returned `reply` in chat history as assistant content so the next turn
-has context; these agent chat turns are held by the client and are not stored
-by this endpoint. The request requires the signed-in dashboard session and its
+agent. Success responses have `{ agent, app, message, reply }`: render `message`
+as the natural-language chat response and keep `reply` for structured details
+(diagnosis fields or Blogger draft state). A Blogger response with
+`reply.blogworthy: false` is a successful “no post” decision, not an API error.
+Keep the returned `message` in chat history as assistant content so the next
+turn has context; these agent chat turns are held by the client and are not
+stored by this endpoint. Error responses include `message` and `error`; an
+upstream response may also include `upstreamStatus` and raw `reply`. The request
+requires the signed-in dashboard session and its
 `X-CSRF-Token`; oversized messages (>2,000 characters), missing apps in a
 multi-app workspace, and unavailable agent services return errors. Calls are
 synchronous and may take up to 120 seconds; keep a loading state visible and

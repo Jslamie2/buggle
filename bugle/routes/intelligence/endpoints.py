@@ -4,7 +4,7 @@ import json
 import time
 import uuid
 
-from flask import Blueprint, g, jsonify, request
+from flask import Blueprint, current_app, g, jsonify, request
 import requests
 
 from bugle.context_builder import build_context
@@ -57,6 +57,69 @@ def _agent_chat_history(value):
     return turns
 
 
+def _agent_reply_message(agent, reply):
+    """Turn each specialist's JSON response into readable chat text."""
+    if agent == "diagnoser":
+        health = reply.get("health")
+        summary = reply.get("summary") or reply.get("summary_label")
+        lines = []
+        if isinstance(health, str):
+            lines.append(f"Health: {health}.")
+        if isinstance(summary, str) and summary.strip():
+            lines.append(summary.strip())
+        issues = reply.get("issues")
+        if isinstance(issues, list) and issues:
+            lines.append("Issues:")
+            for issue in issues[:5]:
+                if isinstance(issue, str):
+                    title = issue
+                elif isinstance(issue, dict):
+                    title = issue.get("title") or issue.get("name") or issue.get("summary")
+                    evidence = issue.get("evidence")
+                    if isinstance(evidence, str) and evidence:
+                        title = f"{title or 'Issue'} — {evidence}"
+                else:
+                    continue
+                if isinstance(title, str) and title.strip():
+                    lines.append(f"• {title.strip()[:500]}")
+        solution = reply.get("solution")
+        if isinstance(solution, dict):
+            solution_summary = solution.get("summary") or solution.get("summary_label")
+            if isinstance(solution_summary, str) and solution_summary.strip():
+                lines.append(f"Suggested fix: {solution_summary.strip()}")
+            steps = solution.get("steps")
+            if isinstance(steps, list):
+                for index, step in enumerate(steps[:5], 1):
+                    if isinstance(step, str) and step.strip():
+                        lines.append(f"{index}. {step.strip()[:500]}")
+            prevention = solution.get("prevention")
+            if isinstance(prevention, str) and prevention.strip():
+                lines.append(f"Prevention: {prevention.strip()[:500]}")
+        if lines:
+            return "\n".join(lines)
+        raw = reply.get("raw")
+        return str(raw)[:2000] if raw else "The Diagnoser returned no readable summary."
+
+    if reply.get("requestError"):
+        return f"The Blogger agent reported an error: {reply['requestError']}"
+    verdict = reply.get("verdict")
+    lines = [verdict.strip()] if isinstance(verdict, str) and verdict.strip() else []
+    post = reply.get("post")
+    if reply.get("blogworthy") is True and isinstance(post, dict):
+        title = post.get("title")
+        if isinstance(title, str) and title.strip():
+            lines.append(f"Draft created: {title.strip()}")
+        state = reply.get("state")
+        if isinstance(state, str) and state.strip():
+            lines.append(f"Draft status: {state.strip()}.")
+    elif reply.get("blogworthy") is False and not lines:
+        lines.append("The Blogger agent did not find this incident suitable for a post.")
+    if lines:
+        return "\n".join(lines)
+    raw = reply.get("raw")
+    return str(raw)[:2000] if raw else "The Blogger agent returned no readable response."
+
+
 @bp.get("/api/agents")
 def agent_list():
     return jsonify({"agents": ["diagnoser", "blogger"]})
@@ -105,8 +168,20 @@ def agent_chat():
 
     try:
         response = requests.post(url, json=payload, timeout=timeout)
-    except requests.RequestException:
-        return jsonify({"error": f"{agent} agent is unavailable"}), 502
+    except requests.Timeout:
+        current_app.logger.warning("Agent chat timed out agent=%s app=%s org=%s", agent, app_name, org)
+        message = f"The {agent.title()} agent took too long to respond. Please try again."
+        return jsonify({"agent": agent, "app": app_name, "error": "agent_timeout", "message": message}), 504
+    except requests.RequestException as exc:
+        current_app.logger.warning(
+            "Agent chat request failed agent=%s app=%s org=%s error=%s",
+            agent,
+            app_name,
+            org,
+            str(exc)[:500],
+        )
+        message = f"The {agent.title()} agent is unavailable right now. Please try again."
+        return jsonify({"agent": agent, "app": app_name, "error": "agent_unavailable", "message": message}), 502
     try:
         result = response.json()
     except ValueError:
@@ -114,12 +189,30 @@ def agent_chat():
     if not isinstance(result, dict):
         result = {"raw": result}
     if not response.ok:
+        current_app.logger.warning(
+            "Agent chat returned HTTP error agent=%s app=%s org=%s status=%s",
+            agent,
+            app_name,
+            org,
+            response.status_code,
+        )
+        message = _agent_reply_message(agent, result)
+        if not message or "no readable" in message.lower():
+            message = f"The {agent.title()} agent returned HTTP {response.status_code}. Please try again."
         return jsonify({
+            "agent": agent,
+            "app": app_name,
             "error": f"{agent} agent request failed",
             "upstreamStatus": response.status_code,
-            "detail": result,
+            "message": message,
+            "reply": result,
         }), 502
-    return jsonify({"agent": agent, "app": app_name, "reply": result})
+    return jsonify({
+        "agent": agent,
+        "app": app_name,
+        "message": _agent_reply_message(agent, result),
+        "reply": result,
+    })
 
 
 @bp.post("/api/chat")
