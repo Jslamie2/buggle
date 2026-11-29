@@ -15,7 +15,9 @@
       --purple: #a879ff;
       --lilac: #d5b8ff;
     }
+
     * { box-sizing: border-box; }
+
     body {
       min-height: 100svh;
       margin: 0;
@@ -29,7 +31,9 @@
         radial-gradient(ellipse at 88% 12%, rgba(162, 91, 180, .12), transparent 38%),
         #24101f;
     }
-    body::before, body::after {
+
+    body::before,
+    body::after {
       content: "";
       position: fixed;
       width: 34rem;
@@ -38,9 +42,17 @@
       border-radius: 50%;
       pointer-events: none;
     }
+
     body::before { transform: scale(.72); }
     body::after { transform: scale(1.08); }
-    main { position: relative; z-index: 1; width: min(100%, 760px); text-align: center; }
+
+    main {
+      position: relative;
+      z-index: 1;
+      width: min(100%, 760px);
+      text-align: center;
+    }
+
     .eyebrow {
       margin: 0 0 12px;
       color: #d4b7ee;
@@ -49,6 +61,7 @@
       letter-spacing: .24em;
       text-transform: uppercase;
     }
+
     h1 {
       margin: 0;
       font-size: clamp(2.7rem, 8vw, 5.4rem);
@@ -56,13 +69,20 @@
       letter-spacing: -.065em;
       font-weight: 850;
     }
+
     h1 span {
       color: transparent;
       background: linear-gradient(100deg, var(--pink), var(--lilac) 55%, var(--purple));
       background-clip: text;
       -webkit-background-clip: text;
     }
-    .mascot-wrap { width: min(77vw, 380px); margin: 5px auto -2px; position: relative; }
+
+    .mascot-wrap {
+      position: relative;
+      width: min(77vw, 380px);
+      margin: 5px auto -2px;
+    }
+
     .mascot-wrap::before {
       content: "";
       position: absolute;
@@ -72,16 +92,40 @@
       filter: blur(46px);
       animation: glow 3.8s ease-in-out infinite;
     }
+
     .mascot { position: relative; display: block; width: 100%; overflow: visible; animation: bugBob 2.6s ease-in-out infinite; }
-    .antenna-wiggle { animation: antennaWiggle 1.8s ease-in-out infinite; transform-box: fill-box; transform-origin: bottom center; }
+
+    .shell-breath {
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: shellBreath 2.6s ease-in-out infinite;
+    }
+
+    .antenna-wiggle {
+      transform-box: fill-box;
+      transform-origin: bottom center;
+      animation: antennaWiggle 1.8s ease-in-out infinite;
+    }
+
     .message {
       margin: 6px auto 0;
       color: #e1d2ee;
       font-size: clamp(1.15rem, 3.6vw, 1.65rem);
       line-height: 1.5;
     }
-    .message strong { display: block; color: #fff7ff; font-size: clamp(1.65rem, 5vw, 2.5rem); letter-spacing: -.035em; }
-    .message em { color: #e9a6ff; font-style: normal; }
+
+    .message strong {
+      display: block;
+      color: #fff7ff;
+      font-size: clamp(1.65rem, 5vw, 2.5rem);
+      letter-spacing: -.035em;
+    }
+
+    .message em {
+      color: #e9a6ff;
+      font-style: normal;
+    }
+
     .fly-tag {
       display: inline-flex;
       align-items: center;
@@ -95,10 +139,37 @@
       font-size: .86rem;
       letter-spacing: .025em;
     }
-    .fly-mark { display: inline-block; width: 14px; height: 14px; border: 2px solid var(--pink); border-radius: 50% 50% 50% 2px; transform: rotate(-45deg); box-shadow: 0 0 12px rgba(255, 115, 199, .55); }
-    @keyframes bugBob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-3px); } }
-    @keyframes antennaWiggle { 0%, 100% { transform: rotate(-5deg); } 50% { transform: rotate(6deg); } }
-    @keyframes glow { 0%, 100% { opacity: .55; transform: scale(.92); } 50% { opacity: .95; transform: scale(1.08); } }
+
+    .fly-mark {
+      display: inline-block;
+      width: 14px;
+      height: 14px;
+      border: 2px solid var(--pink);
+      border-radius: 50% 50% 50% 2px;
+      transform: rotate(-45deg);
+      box-shadow: 0 0 12px rgba(255, 115, 199, .55);
+    }
+
+    @keyframes bugBob {
+      0%, 100% { transform: translateY(0); }
+      50% { transform: translateY(-3px); }
+    }
+
+    @keyframes shellBreath {
+      0%, 100% { transform: scale(1); }
+      50% { transform: scale(1.025); }
+    }
+
+    @keyframes antennaWiggle {
+      0%, 100% { transform: rotate(-5deg); }
+      50% { transform: rotate(6deg); }
+    }
+
+    @keyframes glow {
+      0%, 100% { opacity: .55; transform: scale(.92); }
+      50% { opacity: .95; transform: scale(1.08); }
+    }
+
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; scroll-behavior: auto !important; }
     }
@@ -113,26 +184,37 @@
         <title id="buggle-title">Agent Buggle beetle mascot</title>
         <desc id="buggle-desc">A friendly pink beetle with five orange spots, purple wings, large eyes, curved antennae, and four orange legs.</desc>
         <g stroke="#FF7A1A" stroke-width="4" stroke-linecap="round">
-          <line x1="38" y1="72" x2="22" y2="84"/><line x1="36" y1="88" x2="22" y2="98"/>
-          <line x1="82" y1="72" x2="98" y2="84"/><line x1="84" y1="88" x2="98" y2="98"/>
+          <line x1="38" y1="72" x2="22" y2="84" />
+          <line x1="36" y1="88" x2="22" y2="98" />
+          <line x1="82" y1="72" x2="98" y2="84" />
+          <line x1="84" y1="88" x2="98" y2="98" />
         </g>
-        <ellipse cx="38" cy="66" rx="20" ry="30" fill="#8B5CF6" opacity=".55" transform="rotate(-18 38 66)"/>
-        <ellipse cx="82" cy="66" rx="20" ry="30" fill="#8B5CF6" opacity=".55" transform="rotate(18 82 66)"/>
-        <ellipse cx="60" cy="70" rx="34" ry="38" fill="#FF2E88"/>
-        <ellipse cx="60" cy="70" rx="34" ry="38" fill="none" stroke="#D61E6E" stroke-width="2"/>
-        <line x1="60" y1="34" x2="60" y2="104" stroke="#D61E6E" stroke-width="2"/>
-        <circle cx="46" cy="56" r="6" fill="#FF7A1A"/><circle cx="74" cy="56" r="6" fill="#FF7A1A"/>
-        <circle cx="44" cy="82" r="5" fill="#FF7A1A"/><circle cx="76" cy="82" r="5" fill="#FF7A1A"/>
-        <circle cx="60" cy="92" r="4" fill="#FF7A1A"/>
-        <circle cx="60" cy="30" r="16" fill="#1A1A1E" stroke="#FF2E88" stroke-width="2"/>
-        <circle cx="54" cy="28" r="6" fill="#FFFFFF"/><circle cx="66" cy="28" r="6" fill="#FFFFFF"/>
-        <circle cx="55" cy="29" r="3" fill="#0A0A0B"/><circle cx="67" cy="29" r="3" fill="#0A0A0B"/>
-        <circle cx="56" cy="27" r="1" fill="#FFFFFF"/><circle cx="68" cy="27" r="1" fill="#FFFFFF"/>
+        <ellipse cx="38" cy="66" rx="20" ry="30" fill="#8B5CF6" opacity=".55" transform="rotate(-18 38 66)" />
+        <ellipse cx="82" cy="66" rx="20" ry="30" fill="#8B5CF6" opacity=".55" transform="rotate(18 82 66)" />
+        <g class="shell-breath">
+          <ellipse cx="60" cy="70" rx="34" ry="38" fill="#FF2E88" />
+          <ellipse cx="60" cy="70" rx="34" ry="38" fill="none" stroke="#D61E6E" stroke-width="2" />
+          <line x1="60" y1="34" x2="60" y2="104" stroke="#D61E6E" stroke-width="2" />
+          <circle cx="46" cy="56" r="6" fill="#FF7A1A" />
+          <circle cx="74" cy="56" r="6" fill="#FF7A1A" />
+          <circle cx="44" cy="82" r="5" fill="#FF7A1A" />
+          <circle cx="76" cy="82" r="5" fill="#FF7A1A" />
+          <circle cx="60" cy="92" r="4" fill="#FF7A1A" />
+        </g>
+        <circle cx="60" cy="30" r="16" fill="#1A1A1E" stroke="#FF2E88" stroke-width="2" />
+        <circle cx="54" cy="28" r="6" fill="#FFFFFF" />
+        <circle cx="66" cy="28" r="6" fill="#FFFFFF" />
+        <circle cx="55" cy="29" r="3" fill="#0A0A0B" />
+        <circle cx="67" cy="29" r="3" fill="#0A0A0B" />
+        <circle cx="56" cy="27" r="1" fill="#FFFFFF" />
+        <circle cx="68" cy="27" r="1" fill="#FFFFFF" />
         <g class="antenna-wiggle" stroke="#FF7A1A" stroke-width="3" stroke-linecap="round">
-          <path d="M54 16 Q48 6 40 4" fill="none"/><circle cx="40" cy="4" r="3" fill="#FF7A1A" stroke="none"/>
+          <path d="M54 16 Q48 6 40 4" fill="none" />
+          <circle cx="40" cy="4" r="3" fill="#FF7A1A" stroke="none" />
         </g>
         <g class="antenna-wiggle" stroke="#FF7A1A" stroke-width="3" stroke-linecap="round">
-          <path d="M66 16 Q72 6 80 4" fill="none"/><circle cx="80" cy="4" r="3" fill="#FF7A1A" stroke="none"/>
+          <path d="M66 16 Q72 6 80 4" fill="none" />
+          <circle cx="80" cy="4" r="3" fill="#FF7A1A" stroke="none" />
         </g>
       </svg>
     </div>

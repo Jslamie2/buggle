@@ -38,17 +38,6 @@ class RedisRest:
             raise RedisUnavailable("Upstash Redis command failed")
         return payload.get("result")
 
-    def get(self, key):
-        value = self.execute("GET", key)
-        if value is None:
-            return None
-        if isinstance(value, bytes):
-            value = value.decode("utf-8")
-        try:
-            return json.loads(value)
-        except (TypeError, ValueError):
-            return value
-
     def set(self, key, value, ttl=None, only_if_absent=False):
         command = ["SET", key, json.dumps(value, separators=(",", ":"))]
         if ttl is not None:
@@ -56,14 +45,6 @@ class RedisRest:
         if only_if_absent:
             command.append("NX")
         return self.execute(*command)
-
-    def delete(self, key):
-        return self.execute("DEL", key)
-
-    def increment(self, key, ttl):
-        value = self.execute("INCR", key)
-        self.execute("EXPIRE", key, int(ttl))
-        return int(value)
 
     def push(self, key, value):
         return self.execute("LPUSH", key, json.dumps(value, separators=(",", ":")))
@@ -79,13 +60,6 @@ class RedisRest:
             "if redis.call('get', KEYS[1]) == ARGV[1] then "
             "return redis.call('del', KEYS[1]) else return 0 end"
         )
-        return self.execute("EVAL", script, 1, key, value)
-
-    def set_job(self, job_id, data, ttl=3600):
-        return self.set(f"bugle:job:{job_id}", data, ttl=ttl)
-
-    def get_job(self, job_id):
-        return self.get(f"bugle:job:{job_id}")
-
+        return self.execute("EVAL", script, 1, key, json.dumps(value, separators=(",", ":")))
 
 redis = RedisRest()

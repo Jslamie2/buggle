@@ -6,7 +6,6 @@ import uuid
 
 os.environ["NEON_DATABASE_URL"] = ""
 os.environ["BUGLE_DATABASE"] = ":memory:"
-os.environ["BUGLE_INGESTION_KEY"] = "fallback-secret"
 
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -14,7 +13,14 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 import app as bugle_app
 from bugle import fly_identity
 from database import db
-from models import App, User, Workspace, WorkspaceActiveFlyOrganization, WorkspaceHit
+from models import (
+    App,
+    SystemPrincipal,
+    Workspace,
+    WorkspaceActiveFlyOrganization,
+    WorkspaceFlyOrganization,
+    WorkspaceHit,
+)
 
 KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
@@ -45,19 +51,22 @@ class HitIngestionTest(unittest.TestCase):
         fly_identity._jwks_client = lambda _org: _FakeJwks()
         with cls.app.app_context():
             db.create_all()
-            db.session.add(User(**{
-                c.name: ("u1" if c.name == "id" else "u@x.com" if c.name == "email"
-                         else 0.0 if c.name.endswith("_at") else "x")
-                for c in User.__table__.columns
-                if not c.nullable and c.default is None and c.server_default is None
-            }))
+            db.session.add(SystemPrincipal(
+                id="u1",
+                email="system@example.invalid",
+                password_hash="!disabled!",
+                created_at=0.0,
+            ))
             db.session.flush()
             for wid, org in (("w1", "acme"), ("w2", "other")):
                 db.session.add(Workspace(id=wid, name="n", owner_id="u1", created_at=0.0))
                 db.session.flush()
                 db.session.add(WorkspaceActiveFlyOrganization(workspace_id=wid, org=org))
+                db.session.add(WorkspaceFlyOrganization(
+                    workspace_id=wid, org=org, created_at=0.0
+                ))
                 db.session.add(App(id=str(uuid.uuid4()), workspace_id=wid, name="web",
-                                   last_synced_at=time.time()))
+                                   org=org, last_synced_at=time.time()))
             db.session.commit()
 
     @classmethod
@@ -106,28 +115,3 @@ class HitIngestionTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class ExpiredOrgTokenTest(unittest.TestCase):
-    def test_fly_401_marks_org_for_reconnect_and_clears_on_save(self):
-        from unittest.mock import patch
-        from bugle import services
-        from repositories import fly_connections as fly_repo
-
-        class Resp:
-            status_code = 401
-            text = ""
-            def json(self):
-                return {"error": "unauthorized"}
-
-        with bugle_app.app.app_context(), \
-                patch.object(fly_repo, "get_workspace_org_connection",
-                             return_value={"org": "acme", "token": "t"}), \
-                patch.object(services.requests, "get", return_value=Resp()):
-            status, data = services.fly_get("w1", services.MACHINES_API, "/v1/apps", org="acme")
-            self.assertEqual(status, 409)
-            self.assertEqual(data["code"], "fly_token_invalid")
-            self.assertEqual(data["org"], "acme")
-            self.assertTrue(services.token_invalid("w1", "acme"))
-            services.clear_token_invalid("w1", "acme")
-            self.assertFalse(services.token_invalid("w1", "acme"))

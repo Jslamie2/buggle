@@ -7,60 +7,24 @@ import time
 from flask import Blueprint, g, jsonify, request
 
 from bugle.events import EventEnvelope
-from config import BUGLE_INGESTION_KEY
 from bugle.services import error_json, fly_app_names, requested_org
 from bugle.fly_identity import IdentityError, verify_fly_token
 from database import db
-from models import App, WorkspaceActiveFlyOrganization
-from repositories import observability, telemetry
+from models import App, WorkspaceActiveFlyOrganization, WorkspaceFlyOrganization
+from repositories import telemetry
 
 bp = Blueprint("sdk", __name__)
 
 
-@bp.get("/api/installations")
-def list_installations():
-    org, error = requested_org(g.workspace_id)
-    if error:
-        return error
-    status, names, detail = fly_app_names(g.workspace_id, org)
-    if status != 200:
-        return error_json(detail, status)
-    reporting = {
-        name for name, count in telemetry.get_workspace_hits(
-            g.workspace_id, time.time() - 86400, apps=names, org=org
-        )[0].items() if count
-    }
-    return jsonify(
-        {
-            "apps": [{"app": name, "configured": True, "reporting": name in reporting} for name in names],
-            "keyMode": "fly-identity",
-        }
-    )
-
-
-@bp.post("/api/installations")
-def create_installation():
-    return (
-        jsonify(
-            {
-                "error": "No key is needed. Add the Bugle SDK middleware to a Fly app and it authenticates with its Fly machine identity."
-            }
-        ),
-        410,
-    )
-
-
-@bp.delete("/api/installations/<app_name>")
-def revoke_installation(app_name):
-    return jsonify({"error": "Keys are not used; the SDK authenticates with Fly machine identity."}), 410
-
-
 def _org_is_active_somewhere(org):
     return (
-        db.session.query(WorkspaceActiveFlyOrganization.workspace_id)
+        db.session.query(WorkspaceFlyOrganization.workspace_id)
         .filter_by(org=org)
         .first()
         is not None
+        or db.session.query(WorkspaceActiveFlyOrganization.workspace_id)
+        .filter_by(org=org)
+        .first() is not None
     )
 
 
@@ -69,7 +33,7 @@ def _resolve_hit_source(body):
 
     Fly identity tokens are the primary credential: the app, machine and org come
     from the signed token, never from the request body. The shared
-    BUGLE_INGESTION_KEY remains only as an optional fallback for non-Fly testing.
+    No caller-controlled app, machine, or organization identity is trusted.
     """
     auth = request.headers.get("Authorization", "")
     if auth.lower().startswith("bearer "):
@@ -80,46 +44,25 @@ def _resolve_hit_source(body):
         rows = (
             db.session.query(App.workspace_id)
             .join(
-                WorkspaceActiveFlyOrganization,
-                WorkspaceActiveFlyOrganization.workspace_id == App.workspace_id,
+                WorkspaceFlyOrganization,
+                WorkspaceFlyOrganization.workspace_id == App.workspace_id,
             )
             .filter(
                 App.name == identity["app"],
-                WorkspaceActiveFlyOrganization.org == identity["org"],
+                App.org == identity["org"],
+                WorkspaceFlyOrganization.org == identity["org"],
             )
             .all()
         )
         workspace_ids = {row[0] for row in rows}
         if not workspace_ids:
             return None, None, None, None, (
-                jsonify({"error": "app is not in an active Bugle organization"}),
+                jsonify({"error": "app is not mapped to this Bugle organization"}),
                 404,
             )
         machine = identity["machine"] or ""
         return identity["app"], machine, identity["org"], workspace_ids, None
 
-    supplied = request.headers.get("X-Buggle-Key", "")
-    if BUGLE_INGESTION_KEY and secrets.compare_digest(supplied, BUGLE_INGESTION_KEY):
-        app_name = str(body.get("app", "")).strip()
-        if not app_name:
-            return None, None, None, None, (jsonify({"error": "app is required"}), 400)
-        rows = (
-            db.session.query(App.workspace_id, WorkspaceActiveFlyOrganization.org)
-            .join(
-                WorkspaceActiveFlyOrganization,
-                WorkspaceActiveFlyOrganization.workspace_id == App.workspace_id,
-            )
-            .filter(App.name == app_name)
-            .all()
-        )
-        mappings = {(workspace_id, org) for workspace_id, org in rows}
-        if len(mappings) != 1:
-            return None, None, None, None, (
-                jsonify({"error": "app is unknown or mapped to multiple workspaces or organizations"}),
-                404,
-            )
-        workspace_id, org = next(iter(mappings))
-        return app_name, str(body.get("machine", "")), org, {workspace_id}, None
     return None, None, None, None, (jsonify({"error": "Fly identity token required"}), 401)
 
 

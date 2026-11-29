@@ -2,7 +2,6 @@
 from sqlalchemy import String, and_, case, cast, func, or_
 from database import db
 from models import Hit, WorkspaceHit
-from .base import _commit
 
 
 def add_workspace_hit(workspace_id, event):
@@ -34,7 +33,7 @@ def add_workspace_hit(workspace_id, event):
     if model is Hit:
         payload["user_id"] = None
     db.session.add(model(**payload))
-    _commit()
+    db.session.commit()
     query = model.query.filter_by(workspace_id=workspace_id).order_by(
         model.at.desc(), model.id.desc()
     )
@@ -42,7 +41,7 @@ def add_workspace_hit(workspace_id, event):
     for row in excess:
         db.session.delete(row)
     if excess:
-        _commit()
+        db.session.commit()
     return True
 
 
@@ -105,14 +104,11 @@ def get_workspace_request_rates(workspace_id, since, apps=None, org=None):
         "/api/summary/<path_app>",
         "/api/summary/history",
         "/api/logs/<app_name>",
-        "/api/chat/<job_id>",
-        "/api/blogger/drafts",
     )
     known_browser_poll = or_(
         model.path.in_(internal_routes),
         model.path.like("/api/logs/%"),
         model.path.like("/api/summary/%"),
-        model.path.like("/api/chat/%"),
         model.endpoint.in_(internal_routes),
     )
     socket_io_traffic = or_(
@@ -176,57 +172,6 @@ def get_workspace_request_rates(workspace_id, since, apps=None, org=None):
     for app, machine, user, browser, total in counts_for([model.app, model.machine]):
         machine_rates.setdefault(app, {})[machine] = rate_values(user, browser, total)
     return {"apps": app_rates, "machines": machine_rates}
-
-
-def add_hit(user_id, event):
-    db.session.add(
-        Hit(
-            user_id=user_id,
-            app=event["app"],
-            machine=event["machine"],
-            method=event["method"],
-            path=event["path"],
-            status=event["status"],
-            duration_ms=event["duration_ms"],
-            at=event["at"],
-        )
-    )
-    _commit()
-
-
-def get_hits(user_id, since):
-    rows = (
-        db.session.query(Hit.app, func.count(Hit.id))
-        .filter(Hit.user_id == user_id, Hit.at >= since)
-        .group_by(Hit.app)
-        .all()
-    )
-    recent = (
-        Hit.query.filter_by(user_id=user_id)
-        .order_by(Hit.at.desc(), Hit.id.desc())
-        .limit(50)
-        .all()
-    )
-    return (
-        {app: count for app, count in rows},
-        [
-            {
-                "app": r.app,
-                "machine": r.machine,
-                "method": r.method,
-                "path": r.path,
-                "endpoint": r.endpoint,
-                "request_id": r.request_id,
-                "user_fingerprint": r.user_fingerprint,
-                "fingerprint_scope": r.fingerprint_scope,
-                "traffic_type": r.traffic_type,
-                "status": r.status,
-                "duration_ms": r.duration_ms,
-                "at": r.at,
-            }
-            for r in recent
-        ],
-    )
 
 
 def hit_aggregates(workspace_id, app_name, since, org=None):

@@ -1,9 +1,10 @@
 """Flask application factory and shared request/security configuration."""
 
+import re
 import secrets
 from pathlib import Path
 
-from flask import Flask, g, jsonify, redirect, request, session, url_for
+from flask import Flask, g, jsonify, render_template, request, session
 from sqlalchemy import event
 from werkzeug.exceptions import HTTPException
 from bugle_sdk import BugleMiddleware
@@ -14,27 +15,20 @@ from config import (
     COOKIE_SECURE,
     DATABASE_PATH,
     NEON_DATABASE_URL,
-    SESSION_SECRET,
+    BUGLE_SESSION_SECRET,
 )
 from database import db
-from repositories import authentication as auth_repo
 from repositories import core as core_repo
-from repositories import workspaces as workspace_repo
 from bugle.workers import start_background_workers
-from bugle.routes import (
-    authentication,
-    blog,
-    fly,
-    fixes,
-    intelligence,
-    notifications,
-    sdk,
-    workspaces,
-)
+from bugle.services import validate_fly_org_token
+from bugle.routes.bootstrap import bp as bootstrap_bp
+from bugle.routes.fly import bp as fly_bp
+from bugle.routes.intelligence import bp as intelligence_bp
+from bugle.routes.sdk import bp as sdk_bp
 
 
 def create_app(test_config=None):
-    app = Flask(__name__)
+    app = Flask(__name__, static_folder=None)
     if NEON_DATABASE_URL:
         database_uri = NEON_DATABASE_URL.replace("postgres://", "postgresql+psycopg://", 1)
         if database_uri.startswith("postgresql://"):
@@ -51,7 +45,7 @@ def create_app(test_config=None):
         database_uri = "sqlite:///" + str(database_file)
         engine_options = {"connect_args": {"timeout": 15}}
     app.config.update(
-        SECRET_KEY=SESSION_SECRET,
+        SECRET_KEY=BUGLE_SESSION_SECRET,
         SQLALCHEMY_DATABASE_URI=database_uri,
         SQLALCHEMY_TRACK_MODIFICATIONS=False,
         SQLALCHEMY_ENGINE_OPTIONS=engine_options,
@@ -80,88 +74,52 @@ def create_app(test_config=None):
         if request.method == "OPTIONS":
             return "", 204
 
-        g.user = None
-        user_id = session.get("user_id")
-        if user_id:
-            g.user = auth_repo.get_user(user_id)
-            if (
-                g.user is None
-                or not g.user["email_verified"]
-                or session.get("session_version") != g.user["session_version"]
-                or not auth_repo.valid_login_session(
-                    user_id, session.get("server_session_id")
-                )
-            ):
-                session.clear()
-                g.user = None
-
         g.workspace_id = None
-        g.workspace_role = None
-        if g.user:
-            memberships = workspace_repo.list_workspaces(g.user["id"])
-            active_id = session.get("workspace_id")
-            active = next((w for w in memberships if w["id"] == active_id), None)
-            if active is None and memberships:
-                active = memberships[0]
-                session["workspace_id"] = active["id"]
-            if active:
-                g.workspace_id = active["id"]
-                g.workspace_role = active["role"]
-
-        public_paths = {
-            "/setup",
-            "/status",
-            "/api/health",
-            "/api/auth/signup",
-            "/api/auth/login",
-            "/api/auth/magic-link/request",
-            "/api/auth/magic-link/verify",
-            "/magic-link",
-            "/api/auth/resend-verification",
-            "/verify",
-            "/api/auth/verify",
-            "/api/auth/forgot-password",
-            "/reset-password",
-            "/api/auth/reset-password",
-            "/invite",
-            "/api/auth/logout",
-            "/api/hit",
-        }
-        public_blog = request.path == "/api/blog" or request.path.startswith(
-            "/api/blog/"
+        g.fly_token = None
+        g.fly_org = None
+        legacy_session_keys = (
+            "user_id",
+            "session_version",
+            "server_session_id",
+            "workspace_id",
         )
-        public_page = request.path == "/" or request.path.startswith("/static/")
-        if (
-            request.path not in public_paths
-            and not public_blog
-            and not public_page
-            and request.endpoint
-            not in {
-                "fixes.create_fix",
-                "fixes.agent_actions",
-                "fixes.update_fix_result",
-            }
-            and g.user is None
-        ):
-            if request.path.startswith("/api/"):
-                return jsonify({"error": "authentication required"}), 401
-            return redirect(url_for("auth.setup"))
+        for session_key in legacy_session_keys:
+            session.pop(session_key, None)
 
-        csrf_exempt = {
-            "/api/auth/signup",
-            "/api/auth/login",
-            "/api/auth/magic-link/request",
-            "/api/auth/magic-link/verify",
-            "/api/auth/resend-verification",
-            "/api/auth/verify",
-            "/api/auth/forgot-password",
-            "/api/auth/reset-password",
+        if request.endpoint is None:
+            return jsonify({"error": "not found"}), 404
+        public_paths = {
+            "/api/auth/session",
+            "/api/health",
             "/api/hit",
+            "/api/fly/organizations",
+            "/api/fly/connection",
         }
+        fly_token = request.headers.get("X-Fly-Token", "").strip()
+        fly_org = request.headers.get("X-Fly-Org", "").strip()
+        if len(fly_token) > 8192:
+            return jsonify({"error": "Fly token exceeds 8192 characters"}), 400
+        if bool(fly_token) != bool(fly_org):
+            return jsonify({"error": "send both X-Fly-Token and X-Fly-Org"}), 400
+        if fly_token and fly_org:
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", fly_org):
+                return jsonify({"error": "invalid Fly organization slug"}), 400
+            valid, status, detail = validate_fly_org_token(fly_token, fly_org)
+            if not valid:
+                return jsonify({"error": detail, "code": "fly_token_required"}), status
+            g.fly_token = fly_token
+            g.fly_org = fly_org
+            g.workspace_id = core_repo.ensure_fly_org_workspace(fly_org)
+
+        no_fly_required = request.path in public_paths
+        if request.path.startswith("/api/") and not no_fly_required and not g.fly_token:
+            return jsonify({
+                "error": "Fly organization token required for this request",
+                "code": "fly_token_required",
+            }), 401
         if (
             request.method in {"POST", "PUT", "PATCH", "DELETE"}
-            and request.path not in csrf_exempt
-            and not (request.path == "/api/blog" and request.method == "POST")
+            and request.path in {"/api/fly/organizations", "/api/fly/connection"}
         ):
             expected = session.get("csrf_token", "")
             supplied = request.headers.get("X-CSRF-Token", "")
@@ -181,7 +139,7 @@ def create_app(test_config=None):
             response.headers["Access-Control-Allow-Credentials"] = "true"
             response.headers["Access-Control-Allow-Headers"] = (
                 request.headers.get("Access-Control-Request-Headers")
-                or "Content-Type, Authorization, X-CSRF-Token, X-Buggle-Key"
+                or "Content-Type, Authorization, X-CSRF-Token, X-Fly-Token, X-Fly-Org"
             )
             response.headers[
                 "Access-Control-Allow-Methods"
@@ -196,6 +154,11 @@ def create_app(test_config=None):
             return jsonify({"error": error.description or "request failed"}), error.code
         return error
 
+    @app.get("/")
+    def home():
+        """Render the standalone Buggle mascot page at the site root."""
+        return render_template("index.html")
+
     @app.errorhandler(Exception)
     def internal_error(error):
         app.logger.exception("Unhandled request failure")
@@ -203,16 +166,7 @@ def create_app(test_config=None):
             return jsonify({"error": "internal server error"}), 500
         return "Internal server error", 500
 
-    for blueprint in (
-        authentication.bp,
-        workspaces.bp,
-        fly.bp,
-        sdk.bp,
-        intelligence.bp,
-        blog.bp,
-        notifications.bp,
-        fixes.bp,
-    ):
+    for blueprint in (bootstrap_bp, fly_bp, sdk_bp, intelligence_bp):
         app.register_blueprint(blueprint)
 
     app.config.setdefault("BUGLE_CORS_ORIGINS", [])
