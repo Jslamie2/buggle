@@ -17,14 +17,16 @@ from config import (
     NEON_DATABASE_URL,
     BUGLE_SESSION_SECRET,
 )
-from database import db
+from database import db, ma
 from repositories import core as core_repo
 from bugle.workers import start_background_workers
 from bugle.services import validate_fly_org_token
 from bugle.routes.bootstrap import bp as bootstrap_bp
+from bugle.routes.agents import bp as agents_bp
 from bugle.routes.fly import bp as fly_bp
 from bugle.routes.intelligence import bp as intelligence_bp
 from bugle.routes.sdk import bp as sdk_bp
+from bugle.routes.telegram import bp as telegram_bp
 
 
 def create_app(test_config=None):
@@ -60,6 +62,7 @@ def create_app(test_config=None):
         app.config.update(test_config)
 
     db.init_app(app)
+    ma.init_app(app)
     with app.app_context():
         if db.engine.dialect.name == "sqlite":
 
@@ -88,12 +91,14 @@ def create_app(test_config=None):
 
         if request.endpoint is None:
             return jsonify({"error": "not found"}), 404
-        public_paths = {
-            "/api/auth/session",
-            "/api/health",
-            "/api/hit",
-            "/api/fly/organizations",
-            "/api/fly/connection",
+        public_requests = {
+            ("GET", "/api/auth/session"),
+            ("GET", "/api/health"),
+            ("POST", "/api/hit"),
+            ("POST", "/api/fly/organizations"),
+            ("POST", "/api/fly/connection"),
+            ("POST", "/api/agents"),
+            ("POST", "/api/telegram/webhook"),
         }
         fly_token = request.headers.get("X-Fly-Token", "").strip()
         fly_org = request.headers.get("X-Fly-Org", "").strip()
@@ -108,10 +113,10 @@ def create_app(test_config=None):
             if not valid:
                 return jsonify({"error": detail, "code": "fly_token_required"}), status
             g.fly_token = fly_token
-            g.fly_org = fly_org
-            g.workspace_id = core_repo.ensure_fly_org_workspace(fly_org)
+            g.fly_org = fly_org.lower()
+            g.workspace_id = core_repo.ensure_fly_org_workspace(g.fly_org)
 
-        no_fly_required = request.path in public_paths
+        no_fly_required = (request.method, request.path) in public_requests
         if request.path.startswith("/api/") and not no_fly_required and not g.fly_token:
             return jsonify({
                 "error": "Fly organization token required for this request",
@@ -119,7 +124,18 @@ def create_app(test_config=None):
             }), 401
         if (
             request.method in {"POST", "PUT", "PATCH", "DELETE"}
-            and request.path in {"/api/fly/organizations", "/api/fly/connection"}
+            and (
+                request.path
+                in {
+                    "/api/fly/organizations",
+                    "/api/fly/connection",
+                    "/api/telegram/link",
+                }
+                or (
+                    request.method == "DELETE"
+                    and request.path.startswith("/api/fly/organizations/")
+                )
+            )
         ):
             expected = session.get("csrf_token", "")
             supplied = request.headers.get("X-CSRF-Token", "")
@@ -166,7 +182,14 @@ def create_app(test_config=None):
             return jsonify({"error": "internal server error"}), 500
         return "Internal server error", 500
 
-    for blueprint in (bootstrap_bp, fly_bp, sdk_bp, intelligence_bp):
+    for blueprint in (
+        bootstrap_bp,
+        fly_bp,
+        sdk_bp,
+        intelligence_bp,
+        agents_bp,
+        telegram_bp,
+    ):
         app.register_blueprint(blueprint)
 
     app.config.setdefault("BUGLE_CORS_ORIGINS", [])

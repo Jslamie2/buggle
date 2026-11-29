@@ -1,14 +1,21 @@
 """Fly-identity SDK ingestion and dashboard hit aggregation endpoints."""
 import hashlib
-import re
 import secrets
 import time
 
-from flask import Blueprint, g, jsonify, request
+from flask import Blueprint, current_app, g, jsonify, request
 
 from bugle.events import EventEnvelope
 from bugle.services import error_json, fly_app_names, requested_org
 from bugle.fly_identity import IdentityError, verify_fly_token
+from bugle.integrations.redis_rest import redis
+from bugle.schemas import (
+    HitIngestionRequestSchema,
+    HitIngestionResponseSchema,
+    HitSchema,
+    HitsDashboardResponseSchema,
+    load_json_body,
+)
 from database import db
 from models import App, WorkspaceActiveFlyOrganization, WorkspaceFlyOrganization
 from repositories import telemetry
@@ -28,12 +35,12 @@ def _org_is_active_somewhere(org):
     )
 
 
-def _resolve_hit_source(body):
+def _resolve_hit_source():
     """Return (app_name, machine, org, workspace_ids, error_response).
 
     Fly identity tokens are the primary credential: the app, machine and org come
-    from the signed token, never from the request body. The shared
-    No caller-controlled app, machine, or organization identity is trusted.
+    from the signed token, never from the request body. No caller-controlled
+    app, machine, or organization identity is trusted.
     """
     auth = request.headers.get("Authorization", "")
     if auth.lower().startswith("bearer "):
@@ -68,19 +75,12 @@ def _resolve_hit_source(body):
 
 @bp.post("/api/hit")
 def hit():
-    body = request.get_json(silent=True)
-    if not isinstance(body, dict):
-        return jsonify({"error": "body must be JSON"}), 400
-    app_name, machine, org, workspace_ids, error = _resolve_hit_source(body)
+    body, error = load_json_body(HitIngestionRequestSchema())
     if error:
         return error
-    try:
-        status = int(body.get("status", 0))
-        duration = max(0, int(body.get("duration_ms", 0)))
-    except (ValueError, TypeError):
-        return jsonify({"error": "status and duration_ms must be integers"}), 400
-    if not 0 <= status <= 599:
-        return jsonify({"error": "status must be between 0 and 599"}), 400
+    app_name, machine, org, workspace_ids, error = _resolve_hit_source()
+    if error:
+        return error
     raw_request_id = body.get("request_id")
     if raw_request_id is None or raw_request_id == "":
         request_id = secrets.token_urlsafe(24)
@@ -94,54 +94,37 @@ def hit():
     else:
         request_id = raw_request_id.strip()
 
-    raw_scope = body.get("fingerprint_scope")
-    raw_fingerprint = body.get("user_fingerprint")
-    if raw_scope is None and raw_fingerprint is None:
+    fingerprint_scope = body.get("fingerprint_scope")
+    user_fingerprint = body.get("user_fingerprint")
+    if fingerprint_scope is None and user_fingerprint is None:
         # Compatibility for old SDK clients: identify this event only, never a user.
         user_fingerprint = hashlib.sha256(
             f"request:{app_name}:{request_id}".encode("utf-8")
         ).hexdigest()
         fingerprint_scope = "request"
-    else:
-        if not isinstance(raw_scope, str) or raw_scope not in {"user", "request"}:
-            return jsonify({"error": "fingerprint_scope must be 'user' or 'request'"}), 400
-        if not isinstance(raw_fingerprint, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", raw_fingerprint):
-            return jsonify({"error": "user_fingerprint must be a 64-character hexadecimal value"}), 400
-        user_fingerprint = raw_fingerprint.lower()
-        fingerprint_scope = raw_scope
 
-    path = body.get("path", "")
-    if not isinstance(path, str):
-        return jsonify({"error": "path must be a string"}), 400
-    path = path[:2048]
+    path = body["path"]
     endpoint = body.get("endpoint")
     if endpoint is None or endpoint == "":
         endpoint = path[:512]
-    elif not isinstance(endpoint, str):
-        return jsonify({"error": "endpoint must be a string"}), 400
-    elif len(endpoint) > 512:
-        return jsonify({"error": "endpoint must be at most 512 characters"}), 400
     else:
         endpoint = endpoint.strip()
 
-    raw_traffic_type = body.get("traffic_type", "")
-    if raw_traffic_type not in (None, "", "browser", "user"):
-        return jsonify({"error": "traffic_type must be 'browser', 'user', or empty"}), 400
-    traffic_type = raw_traffic_type or ""
+    traffic_type = body.get("traffic_type") or ""
 
     event = {
         "app": app_name,
         "org": org,
         "machine": machine[:128],
-        "method": str(body.get("method", ""))[:16],
+        "method": body["method"],
         "path": path,
         "endpoint": endpoint,
         "request_id": request_id,
         "user_fingerprint": user_fingerprint,
         "fingerprint_scope": fingerprint_scope,
         "traffic_type": traffic_type,
-        "status": status,
-        "duration_ms": duration,
+        "status": body["status"],
+        "duration_ms": body["duration_ms"],
         "at": time.time(),
     }
     envelope = EventEnvelope.from_hit(event)
@@ -149,10 +132,20 @@ def hit():
     stored = False
     try:
         for workspace_id in workspace_ids:
-            stored = telemetry.add_workspace_hit(workspace_id, event) or stored
+            newly_stored = telemetry.add_workspace_hit(workspace_id, event)
+            stored = newly_stored or stored
+            if newly_stored:
+                try:
+                    redis.record_hit(workspace_id, org, event)
+                except Exception:
+                    current_app.logger.warning(
+                        "Hit stored in SQL but Redis hot telemetry update failed app=%s org=%s",
+                        app_name,
+                        org,
+                    )
     except Exception:
         return jsonify({"error": "could not store hit"}), 500
-    return jsonify({
+    response = {
         "ok": True,
         "duplicate": not stored,
         "hit": {
@@ -160,11 +153,11 @@ def hit():
             for key in (
                 "app", "org", "machine", "method", "path", "endpoint",
                 "request_id", "user_fingerprint", "fingerprint_scope",
-                "traffic_type",
-                "status", "duration_ms", "at",
+                "traffic_type", "status", "duration_ms", "at",
             )
         },
-    })
+    }
+    return jsonify(HitIngestionResponseSchema().dump(response))
 
 
 @bp.get("/api/hits")
@@ -195,11 +188,10 @@ def hits():
         for name in apps
     }
     machine_rates = {name: rates["machines"].get(name, {}) for name in apps}
-    return jsonify(
-        {
-            "last_minute": last_minute,
-            "requests_per_minute": request_rates,
-            "machine_requests_per_minute": machine_rates,
-            "hits": recent,
-        }
-    )
+    response = {
+        "last_minute": last_minute,
+        "requests_per_minute": request_rates,
+        "machine_requests_per_minute": machine_rates,
+        "hits": HitSchema(many=True).dump(recent),
+    }
+    return jsonify(HitsDashboardResponseSchema().dump(response))

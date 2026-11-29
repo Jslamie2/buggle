@@ -6,6 +6,8 @@ import uuid
 
 os.environ["NEON_DATABASE_URL"] = ""
 os.environ["BUGLE_DATABASE"] = ":memory:"
+os.environ["UPSTASH_REDIS_REST_URL"] = ""
+os.environ["UPSTASH_REDIS_REST_TOKEN"] = ""
 
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa

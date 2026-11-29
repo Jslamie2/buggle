@@ -33,13 +33,65 @@ class WorkspaceActiveFlyOrganization(db.Model):
 
 
 class WorkspaceFlyOrganization(db.Model):
-    """Org-to-workspace mapping only; Fly credentials are never stored here."""
+    """Saved organization mapping with its Fly token encrypted at rest."""
     __tablename__ = "workspace_fly_organizations"
     workspace_id = db.Column(
         db.String, db.ForeignKey("workspaces.id", ondelete="CASCADE"), primary_key=True
     )
     org = db.Column(db.String, primary_key=True)
     created_at = db.Column(db.Float, nullable=False)
+    encrypted_token = db.Column(db.Text)
+
+
+class TelegramConnection(db.Model):
+    """Telegram chat linked to one organization workspace."""
+    __tablename__ = "telegram_connections"
+    workspace_id = db.Column(
+        db.String, db.ForeignKey("workspaces.id", ondelete="CASCADE"), primary_key=True
+    )
+    org = db.Column(db.String, primary_key=True)
+    chat_id = db.Column(db.String, nullable=False)
+    username = db.Column(db.String(128))
+    linked_at = db.Column(db.Float, nullable=False)
+
+
+class Diagnosis(db.Model):
+    """Structured diagnosis records submitted by the Sprite agents."""
+    __tablename__ = "diagnoses"
+    id = db.Column(db.String, primary_key=True)
+    workspace_id = db.Column(
+        db.String, db.ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    org = db.Column(db.String, nullable=False)
+    app_name = db.Column(db.String, nullable=False)
+    health = db.Column(db.String, nullable=False, default="unknown")
+    title = db.Column(db.String(160), nullable=False)
+    payload = db.Column(db.JSON, nullable=False)
+    created_at = db.Column(db.Float, nullable=False, index=True)
+    __table_args__ = (
+        Index("diagnoses_workspace_org_app_time", "workspace_id", "org", "app_name", "created_at"),
+    )
+
+
+class Incident(db.Model):
+    """Latest state for a diagnosis fingerprint within an org and app."""
+    __tablename__ = "incidents"
+    id = db.Column(db.String, primary_key=True)
+    workspace_id = db.Column(
+        db.String, db.ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    org = db.Column(db.String, nullable=False)
+    app_name = db.Column(db.String, nullable=False)
+    fingerprint = db.Column(db.String(128), nullable=False)
+    title = db.Column(db.String(200), nullable=False)
+    severity = db.Column(db.String(32), nullable=False, default="unknown")
+    occurrences = db.Column(db.Integer, nullable=False, default=1)
+    last_seen_at = db.Column(db.Float, nullable=False)
+    payload = db.Column(db.JSON, nullable=False)
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "org", "app_name", "fingerprint", name="uq_incident_scope_fingerprint"),
+        Index("incidents_workspace_org_app_seen", "workspace_id", "org", "app_name", "last_seen_at"),
+    )
 
 
 class Hit(db.Model):

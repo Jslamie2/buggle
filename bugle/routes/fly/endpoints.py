@@ -3,7 +3,7 @@ import re
 from urllib.parse import quote
 
 import requests
-from flask import Blueprint, current_app, g, jsonify, request
+from flask import Blueprint, current_app, g, jsonify
 
 from bugle.services import (
     FLY_API,
@@ -18,10 +18,26 @@ from bugle.services import (
     fly_headers,
     get_machines,
     requested_org,
+    save_fly_token,
+    saved_fly_token,
     validate_fly_org_token,
 )
 from repositories import core as core_repo
 from repositories import observability
+from models import WorkspaceFlyOrganization
+from database import db
+from bugle.schemas import (
+    FlyAppResponseSchema,
+    FlyConnectionRequestSchema,
+    FlyConnectionResponseSchema,
+    FlyOrganizationDiscoveryRequestSchema,
+    FlyOrganizationSchema,
+    AppListQuerySchema,
+    LogsQuerySchema,
+    LogResponseSchema,
+    load_json_body,
+    load_query,
+)
 
 bp = Blueprint("fly", __name__)
 _slug_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$")
@@ -49,35 +65,74 @@ def _organizations_for_token(token):
     nodes = org_data.get("nodes", []) if isinstance(org_data, dict) else []
     if not isinstance(nodes, list):
         return None, (jsonify({"error": "Fly returned an unexpected organizations response"}), 502)
-    organizations = [
-        {"slug": str(item.get("rawSlug", "")), "name": str(item.get("name", ""))}
-        for item in nodes if isinstance(item, dict) and item.get("rawSlug")
-    ]
+    organizations = []
+    for item in nodes:
+        if not isinstance(item, dict) or not item.get("rawSlug"):
+            continue
+        slug = str(item["rawSlug"])
+        mapping = WorkspaceFlyOrganization.query.filter_by(org=slug.lower()).first()
+        organizations.append({
+            "slug": slug,
+            "name": str(item.get("name", "")),
+            "saved": bool(mapping and mapping.encrypted_token),
+        })
     organizations.sort(key=lambda item: (item["name"].lower(), item["slug"].lower()))
-    return organizations, None
+    return FlyOrganizationSchema(many=True).dump(organizations), None
+
+
+def _apps_for_token(token, org):
+    try:
+        response = requests.get(
+            "https://api.machines.dev/v1/apps",
+            params={"org_slug": org},
+            headers=fly_headers(token),
+            timeout=15,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except requests.RequestException:
+        return None, (jsonify({"error": "could not reach Fly apps API"}), 502)
+    except ValueError:
+        return None, (jsonify({"error": "Fly returned a non-JSON apps response"}), 502)
+    values = payload.get("apps", []) if isinstance(payload, dict) else []
+    return sorted(
+        str(item["name"]) for item in values
+        if isinstance(item, dict) and item.get("name")
+    ), None
 
 
 @bp.post("/api/fly/organizations")
 def list_fly_organizations():
-    body = request.get_json(silent=True)
-    if not isinstance(body, dict):
-        return jsonify({"error": "body must be JSON"}), 400
-    token = str(body.get("token", "")).strip()
-    if not token or len(token) > 8192:
-        return jsonify({"error": "Fly API token is required"}), 400
-    organizations, error = _organizations_for_token(token)
+    body, error = load_json_body(FlyOrganizationDiscoveryRequestSchema())
+    if error:
+        return error
+    organizations, error = _organizations_for_token(body["token"])
     return error if error else jsonify({"organizations": organizations})
+
+
+@bp.get("/api/fly/organizations")
+def saved_fly_organizations():
+    """Return saved organizations in the active Fly-org workspace."""
+    org, error = requested_org(g.workspace_id)
+    if error:
+        return error
+    mapping = WorkspaceFlyOrganization.query.filter_by(
+        workspace_id=g.workspace_id, org=org
+    ).first()
+    saved = bool(mapping and mapping.encrypted_token)
+    organizations = FlyOrganizationSchema(many=True).dump(
+        [{"slug": org, "name": org, "saved": saved}] if saved else []
+    )
+    return jsonify({"organizations": organizations, "active_org": org if saved else None})
 
 
 @bp.post("/api/fly/connection")
 def connect_fly():
-    body = request.get_json(silent=True)
-    if not isinstance(body, dict):
-        return jsonify({"error": "body must be JSON"}), 400
-    token = str(body.get("token", "")).strip()
-    org = str(body.get("org", "")).strip()
-    if not token or len(token) > 8192:
-        return jsonify({"error": "Fly API token is required"}), 400
+    body, error = load_json_body(FlyConnectionRequestSchema())
+    if error:
+        return error
+    token = body["token"]
+    org = body["org"].strip()
     if not org:
         organizations, error = _organizations_for_token(token)
         if error:
@@ -93,21 +148,53 @@ def connect_fly():
     valid, status, detail = validate_fly_org_token(token, org)
     if not valid:
         return jsonify({"error": detail, "code": "fly_token_required"}), status
+    org = org.lower()
     workspace_id = core_repo.ensure_fly_org_workspace(org)
+    try:
+        save_fly_token(workspace_id, org.lower(), token)
+    except (RuntimeError, ValueError) as exc:
+        db.session.rollback()
+        return jsonify({"error": str(exc)}), 503
+    apps, error = _apps_for_token(token, org)
+    if error:
+        return error
     with _cache_lock:
         for key in [key for key in _app_cache if key[0] == workspace_id]:
             _app_cache.pop(key, None)
         for key in [key for key in _machine_cache if key[0] == workspace_id]:
             _machine_cache.pop(key, None)
-    return jsonify({"connected": True, "org": org, "token_persisted": False})
+    return jsonify(FlyConnectionResponseSchema().dump({
+        "connected": True,
+        "org": org,
+        "token_persisted": True,
+        "apps": apps,
+    }))
+
+
+@bp.delete("/api/fly/organizations/<org>")
+def delete_saved_fly_organization(org):
+    """Forget an org token while retaining its telemetry history."""
+    if org.lower() != str(g.fly_org).lower():
+        return jsonify({"error": "organization must match X-Fly-Org"}), 400
+    mapping = WorkspaceFlyOrganization.query.filter_by(
+        workspace_id=g.workspace_id, org=org.lower()
+    ).first()
+    if mapping is None or not mapping.encrypted_token:
+        return jsonify({"error": "organization is not saved"}), 404
+    mapping.encrypted_token = None
+    db.session.commit()
+    return jsonify({"deleted": True, "org": org})
 
 
 @bp.get("/api/apps")
 def list_apps():
+    query, error = load_query(AppListQuerySchema())
+    if error:
+        return error
     org, error = requested_org(g.workspace_id)
     if error:
         return error
-    force_refresh = request.args.get("fresh") == "1"
+    force_refresh = query["fresh"] == "1"
     status, names, detail = fly_app_names(g.workspace_id, org, force=force_refresh)
     if status != 200:
         return error_json(detail, status)
@@ -143,11 +230,14 @@ def list_apps():
         names,
         {item["app"]: item["machines"] for item in result if item["status"] == 200},
     )
-    return jsonify(result)
+    return jsonify(FlyAppResponseSchema(many=True).dump(result))
 
 
 @bp.get("/api/logs/<app_name>")
 def logs(app_name):
+    query, error = load_query(LogsQuerySchema())
+    if error:
+        return error
     org, error = requested_org(g.workspace_id)
     if error:
         return error
@@ -156,7 +246,7 @@ def logs(app_name):
         return error_json(detail, status)
     if not belongs:
         return jsonify({"error": "unknown app"}), 404
-    instance = request.args.get("instance", "").strip()
+    instance = query["instance"].strip()
     params = {"limit": 300}
     if instance:
         params["instance"] = instance
@@ -175,4 +265,4 @@ def logs(app_name):
     lines = lines if isinstance(lines, list) else []
     from bugle.workers import _persist_logs
     _persist_logs(g.workspace_id, org, app_name, {"data": lines})
-    return jsonify({"data": lines, "next_token": None})
+    return jsonify(LogResponseSchema().dump({"data": lines, "next_token": None}))

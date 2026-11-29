@@ -67,24 +67,19 @@ def get_workspace_hits(workspace_id, since, apps=None, org=None):
         recent_query = recent_query.filter(model.app.in_(apps))
     rows = counts_query.group_by(model.app).all()
     recent = recent_query.order_by(model.at.desc(), model.id.desc()).limit(50).all()
-    hits = [
-        {
-            "app": r.app,
-            "machine": r.machine,
-            "method": r.method,
-            "path": r.path,
-            "endpoint": r.endpoint,
-            "request_id": r.request_id,
-            "user_fingerprint": r.user_fingerprint,
-            "fingerprint_scope": r.fingerprint_scope,
-            "traffic_type": r.traffic_type,
-            "status": r.status,
-            "duration_ms": r.duration_ms,
-            "at": r.at,
-        }
-        for r in recent
-    ]
-    return ({app: count for app, count in rows}, hits)
+    return ({app: count for app, count in rows}, recent)
+
+
+def get_recent_workspace_hits(workspace_id, since, app, org, limit=50):
+    """Return bounded, time-filtered hit details for one app and org."""
+    model = Hit if db.engine.dialect.name == "postgresql" else WorkspaceHit
+    return model.query.filter_by(
+        workspace_id=workspace_id,
+        org=org,
+        app=app,
+    ).filter(model.at >= since).order_by(
+        model.at.desc(), model.id.desc()
+    ).limit(limit).all()
 
 
 def get_workspace_request_rates(workspace_id, since, apps=None, org=None):

@@ -3,6 +3,7 @@ import json
 import time
 
 from repositories import observability, telemetry
+from bugle.schemas import SummarySchema
 
 
 def build_context(workspace_id, app_name, org=None):
@@ -31,5 +32,9 @@ def build_context(workspace_id, app_name, org=None):
     }
     summary = observability.latest_summary(workspace_id, app_name, org=org)
     if summary:
-        context["previous_summary"] = observability.summary_dict(summary)
-    return json.dumps(context, ensure_ascii=False, separators=(",", ":"))[:58_000]
+        context["previous_summary"] = SummarySchema().dump(summary)
+    serialized = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
+    while len(serialized) > 42_000 and context["recent_logs"]:
+        context["recent_logs"] = context["recent_logs"][: max(1, len(context["recent_logs"]) // 2)]
+        serialized = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
+    return serialized

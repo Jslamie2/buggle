@@ -1,18 +1,19 @@
-"""Log ingestion, diagnosis queueing, and retention cleanup."""
+"""Persist fresh logs and schedule bounded background retention work."""
+
 import hashlib
-import json
 import re
 import threading
 import time
-import uuid
+from urllib.parse import quote
 from datetime import datetime, timezone
 
-import requests
+from flask import current_app
 
-from bugle.context_builder import build_context
 from bugle.events import EventEnvelope
 from bugle.integrations.redis_rest import RedisUnavailable, redis
-from config import BUGLE_DIAGNOSER_URL
+from bugle.services import FLY_API, MACHINES_API, decrypt_fly_token, fly_get
+from config import LOG_POLL_SECONDS
+from models import WorkspaceFlyOrganization
 from repositories import observability
 
 _LOG_SECRET = re.compile(
@@ -20,14 +21,10 @@ _LOG_SECRET = re.compile(
 )
 _STARTED = set()
 _START_LOCK = threading.Lock()
-_JOB_WAKE = threading.Event()
-
-
-def notify_job_queued():
-    _JOB_WAKE.set()
 
 
 def _clean_log(value):
+    """Redact common credential patterns before persistence or caching."""
     return _LOG_SECRET.sub(
         lambda match: (match.group(1) or "") + "[REDACTED]"
         if match.group(1)
@@ -58,178 +55,64 @@ def _log_entries(payload):
 
 
 def _persist_logs(workspace_id, org, app_name, payload):
+    """Store deduplicated logs, cache recent lines, then notify the Sprite worker."""
     inserted = 0
+    recent = []
     for item in _log_entries(payload)[:300]:
         if not isinstance(item, dict):
             continue
         attributes = item.get("attributes", item)
         if not isinstance(attributes, dict):
             continue
-        timestamp = _timestamp(attributes.get("timestamp", item.get("timestamp")))
+
+        timestamp_value = attributes.get("timestamp", item.get("timestamp"))
+        timestamp = _timestamp(timestamp_value)
         message = _clean_log(attributes.get("message", item.get("message", "")))
         level = str(attributes.get("level", attributes.get("severity", "info"))).lower()
         instance = attributes.get("instance", item.get("instance"))
-        raw_timestamp = attributes.get("timestamp", item.get("timestamp"))
-        identity_time = f"{timestamp:.6f}" if raw_timestamp else "missing-time"
+        identity_time = f"{timestamp:.6f}" if timestamp_value else "missing-time"
         fingerprint = hashlib.sha256(
             f"{org}\n{identity_time}\n{instance or ''}\n{level}\n{message}".encode()
         ).hexdigest()
         envelope = EventEnvelope.from_log(app_name, timestamp, level, message, instance)
         if observability.insert_log(
-            workspace_id, app_name, timestamp, envelope.severity,
-            envelope.message, fingerprint, instance=instance,
-            raw_json=envelope.to_dict(), org=org, commit=False,
+            workspace_id,
+            app_name,
+            timestamp,
+            envelope.severity,
+            envelope.message,
+            fingerprint,
+            instance=instance,
+            raw_json=envelope.to_dict(),
+            org=org,
+            commit=False,
         ):
             inserted += 1
-    if inserted:
-        observability.commit()
-        _queue_live_summary(workspace_id, org, app_name)
-    return inserted
+            recent.append(envelope.to_dict())
 
+    if not inserted:
+        return 0
 
-def _queue_live_summary(workspace_id, org, app_name):
-    if not redis.available:
-        return
-    key = f"bugle:diagnosis:{workspace_id}:{org}:{app_name}"
-    cooldown_key = f"{key}:cooldown"
-    job_id = str(uuid.uuid4())
+    observability.commit()
     try:
-        if redis.set(cooldown_key, job_id, ttl=10, only_if_absent=True) != "OK":
-            return
-        if redis.set(key, job_id, ttl=180, only_if_absent=True) != "OK":
-            return
-        redis.push(
-            "bugle:diagnosis:queue",
-            {"jobId": job_id, "workspaceId": workspace_id, "org": org, "app": app_name},
-        )
-        notify_job_queued()
+        redis.cache_logs(workspace_id, org, app_name, recent)
     except RedisUnavailable:
-        try:
-            redis.release_lock(key, job_id)
-        except RedisUnavailable:
-            pass
-
-
-def _diagnose_app(prompt):
-    if not isinstance(prompt, str) or not prompt.strip():
-        raise ValueError("diagnosis input is empty")
-    try:
-        response = requests.post(
-            BUGLE_DIAGNOSER_URL, json={"text": prompt[:60_000]}, timeout=(5, 120)
+        current_app.logger.warning(
+            "Log rows stored in SQL but Redis cache update failed app=%s org=%s",
+            app_name,
+            org,
         )
-    except requests.RequestException as exc:
-        raise RuntimeError("Buggle diagnoser request failed") from exc
-    if response.status_code != 200:
-        raise RuntimeError(f"Buggle diagnoser returned HTTP {response.status_code}")
+        pass  # SQL is durable; the Redis copy is only a hot cache.
     try:
-        result = response.json()
-    except ValueError:
-        result = {"health": "unknown", "summary": response.text[:4000]}
-    if not isinstance(result, dict):
-        result = {"health": "unknown", "summary": str(result)[:4000]}
-
-    health = result.get("health", "unknown")
-    if not isinstance(health, str) or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,31}", health.strip()):
-        health = "unknown"
-    else:
-        health = health.strip().lower()
-    summary = result.get("summary", "")
-    if not isinstance(summary, str):
-        summary = ""
-    summary = summary.strip() or "The diagnoser returned no summary."
-    title = result.get("summary_label", "")
-    title = title.strip() if isinstance(title, str) else ""
-    issues = result.get("issues", [])
-    if not isinstance(issues, list):
-        issues = []
-    issue_lines = []
-    for issue in issues[:20]:
-        if isinstance(issue, str) and issue.strip():
-            issue_lines.append(issue.strip())
-            title = title or issue.strip()
-        elif isinstance(issue, dict):
-            label = issue.get("title") or issue.get("name") or issue.get("summary")
-            if isinstance(label, str) and label.strip():
-                issue_lines.append(label.strip())
-                title = title or label.strip()
-    title = title or summary.splitlines()[0].strip() or "Issue summary"
-    title = title[:157].rstrip(" .") + "..." if len(title) > 160 else title
-    what_happened = f"Health: {health}. {summary}"
-    if issue_lines:
-        what_happened += " Issues: " + "; ".join(issue_lines)
-
-    solution = result.get("solution", {})
-    if not isinstance(solution, dict):
-        solution = {}
-    steps = solution.get("steps", [])
-    if not isinstance(steps, list):
-        steps = []
-    fix_lines = [
-        f"{index}. {step.strip()}"
-        for index, step in enumerate(
-            [step for step in steps[:20] if isinstance(step, str) and step.strip()], 1
+        redis.enqueue_pipeline(workspace_id, org, app_name, "new_logs")
+    except RedisUnavailable:
+        # Preserve fresh logs even when the shared Sprite queue is unavailable.
+        current_app.logger.warning(
+            "New logs stored but Sprite pipeline enqueue failed app=%s org=%s",
+            app_name,
+            org,
         )
-    ]
-    prevention = solution.get("prevention")
-    if isinstance(prevention, str) and prevention.strip():
-        fix_lines.append("Prevention: " + prevention.strip())
-    fix = "\n".join(fix_lines) or "No specific fix was identified from the available evidence."
-    return health, title, what_happened[:4000], fix[:4000], result
-
-
-def process_job(job, app):
-    workspace_id = job["workspaceId"]
-    org = job["org"]
-    app_name = job["app"]
-    try:
-        with app.app_context():
-            prompt = build_context(workspace_id, app_name, org=org)
-            prompt += (
-                "\nDiagnose this Fly app from its recent logs and request signals. "
-                "Return JSON with health, summary, issues, and solution steps. "
-                "Use health=unknown if evidence is insufficient. Do not invent causes or fixes."
-            )
-            health, title, what_happened, fix, diagnosis = _diagnose_app(prompt)
-            saved = observability.save_summary(
-                workspace_id, app_name, what_happened, fix, org=org,
-                health=health, title=title, diagnosis=diagnosis,
-            )
-            incident = diagnosis.get("incident")
-            app.logger.info(
-                "Diagnosis saved for app=%s org=%s health=%s title=%s incident_id=%s",
-                app_name, org, health, title,
-                incident.get("id", "unknown") if isinstance(incident, dict) else "none",
-            )
-            return saved
-    except Exception:
-        app.logger.exception("Diagnosis job failed app=%s org=%s", app_name, org)
-    finally:
-        try:
-            redis.release_lock(
-                f"bugle:diagnosis:{workspace_id}:{org}:{app_name}", job["jobId"]
-            )
-        except RedisUnavailable:
-            pass
-    return None
-
-
-def _job_worker(app):
-    while True:
-        _JOB_WAKE.wait(timeout=60)
-        _JOB_WAKE.clear()
-        while True:
-            try:
-                job = redis.pop_oldest("bugle:diagnosis:queue")
-            except RedisUnavailable:
-                break
-            if job is None:
-                break
-            process_job(job, app)
-            try:
-                from database import db
-                db.session.remove()
-            except Exception:
-                pass
+    return inserted
 
 
 def _nightly_cleanup(app):
@@ -239,6 +122,7 @@ def _nightly_cleanup(app):
         if now.hour == 3 and last_run != now.date():
             try:
                 from database import db
+
                 with app.app_context():
                     observability.purge_expired_data()
                 db.session.remove()
@@ -248,14 +132,106 @@ def _nightly_cleanup(app):
         time.sleep(60)
 
 
+def _poll_saved_org_logs(app):
+    """Fetch recent logs for every org with a saved, encrypted Fly token."""
+    while True:
+        try:
+            with app.app_context():
+                mappings = WorkspaceFlyOrganization.query.filter(
+                    WorkspaceFlyOrganization.encrypted_token.isnot(None),
+                    WorkspaceFlyOrganization.encrypted_token != "",
+                ).all()
+                for mapping in mappings:
+                    try:
+                        token = decrypt_fly_token(mapping.encrypted_token)
+                        status, payload = fly_get(
+                            mapping.workspace_id,
+                            MACHINES_API,
+                            "/v1/apps",
+                            params={"org_slug": mapping.org},
+                            org=mapping.org,
+                            token=token,
+                        )
+                        if status != 200 or not isinstance(payload, dict):
+                            app.logger.warning(
+                                "Saved-org app poll failed org=%s status=%s",
+                                mapping.org,
+                                status,
+                            )
+                            continue
+                        apps = payload.get("apps", [])
+                        app_names = sorted(
+                            item["name"] for item in apps
+                            if isinstance(item, dict) and item.get("name")
+                        )
+                        machines_by_app = {}
+                        for app_name in app_names:
+                            machine_status, machines = fly_get(
+                                mapping.workspace_id,
+                                MACHINES_API,
+                                f"/v1/apps/{quote(app_name, safe='')}/machines",
+                                org=mapping.org,
+                                token=token,
+                            )
+                            if machine_status == 200 and isinstance(machines, list):
+                                machines_by_app[app_name] = [
+                                    {
+                                        key: machine.get(key)
+                                        for key in ("id", "name", "state", "region")
+                                    }
+                                    for machine in machines
+                                    if isinstance(machine, dict)
+                                ]
+                            log_status, log_payload = fly_get(
+                                mapping.workspace_id,
+                                FLY_API,
+                                f"/api/v1/apps/{quote(app_name, safe='')}/logs",
+                                params={"limit": 100},
+                                scheme="FlyV1",
+                                timeout=15,
+                                org=mapping.org,
+                                token=token,
+                            )
+                            if log_status == 200:
+                                _persist_logs(
+                                    mapping.workspace_id,
+                                    mapping.org,
+                                    app_name,
+                                    log_payload,
+                                )
+                            else:
+                                app.logger.warning(
+                                    "Saved-org log poll failed app=%s org=%s status=%s",
+                                    app_name,
+                                    mapping.org,
+                                    log_status,
+                                )
+                        observability.sync_apps_and_machines(
+                            mapping.workspace_id,
+                            mapping.org,
+                            app_names,
+                            machines_by_app,
+                        )
+                    except Exception:
+                        app.logger.exception(
+                            "Saved-org polling failed org=%s", mapping.org
+                        )
+                    finally:
+                        from database import db
+                        db.session.remove()
+        except Exception:
+            app.logger.exception("Saved-org log poller failed")
+        time.sleep(LOG_POLL_SECONDS)
+
+
 def start_background_workers(app):
+    """Start Fly log polling and retention; Sprite consumes queued pipeline jobs."""
     with _START_LOCK:
         if id(app) in _STARTED:
             return
         _STARTED.add(id(app))
-        _JOB_WAKE.set()
     for target, name in (
-        (_job_worker, "bugle-diagnosis-worker"),
         (_nightly_cleanup, "bugle-retention-cleanup"),
+        (_poll_saved_org_logs, "bugle-saved-org-log-poller"),
     ):
         threading.Thread(target=target, args=(app,), name=name, daemon=True).start()

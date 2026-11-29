@@ -6,8 +6,10 @@ from urllib.parse import quote
 
 import requests
 from flask import g, has_request_context, jsonify, request
+from cryptography.fernet import Fernet, InvalidToken
 
-from config import APPS_TTL
+from config import APPS_TTL, BUGLE_ENCRYPTION_KEY
+from models import WorkspaceFlyOrganization
 
 MACHINES_API = "https://api.machines.dev"
 FLY_API = "https://api.fly.io"
@@ -16,6 +18,48 @@ _machine_cache = {}
 _cache_lock = __import__("threading").RLock()
 _fly_credential_checks = {}
 _apps_executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="bugle-fly-read")
+
+
+def _token_cipher():
+    if not BUGLE_ENCRYPTION_KEY:
+        raise RuntimeError("BUGLE_ENCRYPTION_KEY is not configured")
+    try:
+        key = BUGLE_ENCRYPTION_KEY.encode("ascii")
+        key += b"=" * (-len(key) % 4)
+        return Fernet(key)
+    except (ValueError, UnicodeEncodeError) as exc:
+        raise RuntimeError("BUGLE_ENCRYPTION_KEY must be a valid Fernet key") from exc
+
+
+def encrypt_fly_token(token):
+    return _token_cipher().encrypt(token.encode("utf-8")).decode("ascii")
+
+
+def decrypt_fly_token(encrypted_token):
+    if not encrypted_token:
+        return None
+    try:
+        return _token_cipher().decrypt(encrypted_token.encode("ascii")).decode("utf-8")
+    except (InvalidToken, UnicodeEncodeError) as exc:
+        raise RuntimeError("The saved Fly token cannot be decrypted; reconnect the organization") from exc
+
+
+def save_fly_token(workspace_id, org, token):
+    mapping = WorkspaceFlyOrganization.query.filter_by(
+        workspace_id=workspace_id, org=org
+    ).first()
+    if mapping is None:
+        raise ValueError("Fly organization is not mapped to this workspace")
+    mapping.encrypted_token = encrypt_fly_token(token)
+    from database import db
+    db.session.commit()
+
+
+def saved_fly_token(workspace_id, org):
+    mapping = WorkspaceFlyOrganization.query.filter_by(
+        workspace_id=workspace_id, org=org
+    ).first()
+    return decrypt_fly_token(mapping.encrypted_token) if mapping else None
 
 
 def _prune_cache(cache, now, max_age, max_entries=1024):

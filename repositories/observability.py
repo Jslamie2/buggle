@@ -14,6 +14,8 @@ def sync_apps_and_machines(workspace_id, org, app_names, machines_by_app):
             row = App(id=str(uuid.uuid4()), workspace_id=workspace_id, org=org, name=app_name)
             db.session.add(row)
         row.last_synced_at = now
+        if app_name not in machines_by_app:
+            continue
         current_ids = set()
         for machine_data in machines_by_app.get(app_name, []):
             machine_id = str(machine_data.get("id", ""))
@@ -128,19 +130,7 @@ def save_summary(workspace_id, app_name, what_happened, fix, org=None,
     )
     db.session.add(row)
     db.session.commit()
-    return summary_dict(row)
-
-
-def summary_dict(row):
-    result = {
-        "app": row.app_name,
-        "health": row.health or "unknown",
-        "title": row.title or "Issue summary",
-        "whatHappened": row.what_happened,
-        "fix": row.fix,
-        "createdAt": row.created_at,
-    }
-    return result
+    return row
 
 
 def latest_summary(workspace_id, app_name, org=None):
@@ -155,7 +145,7 @@ def summary_history(workspace_id, app_name, org=None, limit=50):
     if org is not None:
         query = query.filter_by(org=org)
     rows = query.order_by(Summary.created_at.desc()).limit(limit).all()
-    return [summary_dict(row) for row in rows]
+    return rows
 
 
 def purge_expired_data(now=None):

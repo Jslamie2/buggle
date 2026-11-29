@@ -23,7 +23,7 @@ _REMOVED_TABLES = (
     "memberships", "workspace_invites", "fly_connections",
     "workspace_fly_connections", "installations", "workspace_installations",
     "blogger_drafts", "chat_messages", "fix_proposals", "advisor_notes",
-    "posts", "blog_posts", "telegram_connections", "sent_notifications",
+    "posts", "blog_posts", "sent_notifications",
 )
 
 
@@ -68,14 +68,17 @@ def init_db():
         _add_column(connection, summary_columns, "summaries", "title", "VARCHAR(160) NOT NULL DEFAULT 'Issue summary'")
         _add_column(connection, summary_columns, "summaries", "diagnosis", "JSON")
 
-        # Erase legacy credentials and remove the no-longer-used token column,
-        # retaining the organization mapping that scopes existing telemetry.
+        # Keep organization mappings, but store only Fernet-encrypted Fly tokens.
         tables = set(inspect(db.engine).get_table_names())
         if "workspace_fly_organizations" in tables:
             columns = {item["name"] for item in inspect(db.engine).get_columns("workspace_fly_organizations")}
-            if "encrypted_token" in columns:
-                connection.execute(text("UPDATE workspace_fly_organizations SET encrypted_token = ''"))
-                connection.execute(text("ALTER TABLE workspace_fly_organizations DROP COLUMN encrypted_token"))
+            _add_column(
+                connection,
+                columns,
+                "workspace_fly_organizations",
+                "encrypted_token",
+                "TEXT",
+            )
 
         if db.engine.dialect.name == "postgresql":
             connection.execute(text("ALTER TABLE hits ALTER COLUMN user_id DROP NOT NULL"))
