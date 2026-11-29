@@ -12,7 +12,7 @@ import requests
 from bugle.context_builder import build_context
 from bugle.events import EventEnvelope
 from bugle.integrations.redis_rest import RedisUnavailable, redis
-from config import BUGGLE_DIAGNOSER_URL
+from config import BUGLE_DIAGNOSER_URL
 from repositories import observability
 
 _LOG_SECRET = re.compile(
@@ -115,7 +115,7 @@ def _diagnose_app(prompt):
         raise ValueError("diagnosis input is empty")
     try:
         response = requests.post(
-            BUGGLE_DIAGNOSER_URL, json={"text": prompt[:60_000]}, timeout=(5, 120)
+            BUGLE_DIAGNOSER_URL, json={"text": prompt[:60_000]}, timeout=(5, 120)
         )
     except requests.RequestException as exc:
         raise RuntimeError("Buggle diagnoser request failed") from exc
