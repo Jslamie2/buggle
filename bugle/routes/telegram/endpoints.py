@@ -3,6 +3,7 @@
 import secrets
 import hmac
 import time
+import uuid
 
 from flask import Blueprint, current_app, g, jsonify, request
 
@@ -21,6 +22,160 @@ from models import TelegramConnection, WorkspaceFlyOrganization
 bp = Blueprint("telegram", __name__)
 _LINK_CODE_TTL_SECONDS = 600
 _LINK_CODE_PREFIX = "bugle:telegram:link:"
+_CHAT_STATE_PREFIX = "bugle:telegram:chat-state:"
+_CHAT_STATE_TTL_SECONDS = 1800
+
+
+def _reply(chat_id, text):
+    try:
+        send_message(chat_id, text)
+    except TelegramBlocked:
+        current_app.logger.info("Telegram chat blocked Buggle chat_id=%s", chat_id)
+    except TelegramUnavailable:
+        current_app.logger.warning("Telegram reply could not be delivered chat_id=%s", chat_id)
+
+
+def _handle_chat_message(update_id, chat_id, text):
+    """Select a Sprite agent or forward the linked chat's message to its queue."""
+    connections = TelegramConnection.query.filter_by(chat_id=str(chat_id)).all()
+    if not connections:
+        _reply(
+            chat_id,
+            "Connect Telegram from the Buggle dashboard first, then return here and press Start.",
+        )
+        return jsonify({"ok": True})
+
+    message = text.strip()
+    if not message:
+        return jsonify({"ok": True})
+    command = message.split(maxsplit=1)[0].split("@", 1)[0].lower()
+    state_key = f"{_CHAT_STATE_PREFIX}{chat_id}"
+    try:
+        state = redis.get(state_key)
+    except RedisUnavailable:
+        current_app.logger.warning("Telegram chat state lookup unavailable")
+        return jsonify({"error": "chat is temporarily unavailable; please try again"}), 503
+
+    if command == "/org":
+        parts = message.split(maxsplit=1)
+        if len(parts) != 2:
+            orgs = ", ".join(sorted({item.org for item in connections}))
+            _reply(chat_id, f"Choose an organization with /org <slug>. Linked organizations: {orgs}")
+            return jsonify({"ok": True})
+        requested_org = parts[1].strip().lower()
+        connection = next((item for item in connections if item.org.lower() == requested_org), None)
+        if connection is None:
+            orgs = ", ".join(sorted({item.org for item in connections}))
+            _reply(chat_id, f"That organization is not linked to this chat. Linked organizations: {orgs}")
+            return jsonify({"ok": True})
+        selected_agent = state.get("agent") if isinstance(state, dict) else None
+        try:
+            redis.set(
+                state_key,
+                {
+                    "workspace_id": connection.workspace_id,
+                    "org": connection.org,
+                    "agent": selected_agent if selected_agent in {"diagnoser", "blogger"} else None,
+                },
+                ttl=_CHAT_STATE_TTL_SECONDS,
+            )
+        except RedisUnavailable:
+            current_app.logger.warning("Telegram organization selection could not be stored")
+            return jsonify({"error": "chat is temporarily unavailable; please try again"}), 503
+        _reply(chat_id, f"Using organization {connection.org}. Choose /diagnoser or /blogger to chat.")
+        return jsonify({"ok": True})
+
+    if len(connections) == 1:
+        connection = connections[0]
+    else:
+        connection = next(
+            (
+                item
+                for item in connections
+                if isinstance(state, dict)
+                and state.get("workspace_id") == item.workspace_id
+                and state.get("org") == item.org
+            ),
+            None,
+        )
+        if connection is None:
+            orgs = ", ".join(sorted({item.org for item in connections}))
+            _reply(chat_id, f"This chat has multiple organizations linked. Choose one first with /org <slug>: {orgs}")
+            return jsonify({"ok": True})
+
+    if command in {"/diagnoser", "/blogger"}:
+        agent = command[1:]
+        try:
+            redis.set(
+                state_key,
+                {"workspace_id": connection.workspace_id, "org": connection.org, "agent": agent},
+                ttl=_CHAT_STATE_TTL_SECONDS,
+            )
+        except RedisUnavailable:
+            current_app.logger.warning("Telegram chat state storage unavailable")
+            return jsonify({"error": "chat is temporarily unavailable; please try again"}), 503
+        _reply(
+            chat_id,
+            f"You’re chatting with the {agent.title()}. Send your question now. Include the app name so I can pass the right context. Use /diagnoser or /blogger to switch, or /cancel to stop.",
+        )
+        return jsonify({"ok": True})
+
+    if command == "/cancel":
+        try:
+            redis.delete(state_key)
+        except RedisUnavailable:
+            current_app.logger.warning("Telegram chat state could not be cleared")
+            return jsonify({"error": "chat is temporarily unavailable; please try again"}), 503
+        _reply(chat_id, "Chat ended. Send /diagnoser or /blogger whenever you want to start again.")
+        return jsonify({"ok": True})
+
+    if command == "/help":
+        _reply(chat_id, "Choose an organization with /org <slug> if needed. Choose /diagnoser or /blogger, then send a message. Send /cancel to end the chat.")
+        return jsonify({"ok": True})
+
+    if (
+        not isinstance(state, dict)
+        or state.get("workspace_id") != connection.workspace_id
+        or state.get("org") != connection.org
+        or state.get("agent") not in {"diagnoser", "blogger"}
+    ):
+        _reply(chat_id, "Start a chat by sending /diagnoser or /blogger.")
+        return jsonify({"ok": True})
+
+    text = message[:4096]
+    dedupe_id = update_id
+    if dedupe_id is None:
+        telegram_message_id = request.get_json(silent=True) or {}
+        telegram_message_id = telegram_message_id.get("message", {}).get("message_id")
+        dedupe_id = f"{chat_id}:{telegram_message_id or uuid.uuid4().hex}"
+    job = {
+        "type": "telegram_message",
+        "workspace_id": connection.workspace_id,
+        "org": connection.org,
+        "agent": state["agent"],
+        "chat_id": str(chat_id),
+        "text": text,
+        "received_at": time.time(),
+    }
+    try:
+        queued = redis.enqueue_telegram_message(dedupe_id, job)
+    except RedisUnavailable:
+        current_app.logger.warning(
+            "Telegram message could not be queued workspace=%s org=%s agent=%s",
+            connection.workspace_id,
+            connection.org,
+            state["agent"],
+        )
+        return jsonify({"error": "message could not be queued; please try again"}), 503
+    if queued:
+        current_app.logger.info(
+            "Telegram message queued workspace=%s org=%s agent=%s",
+            connection.workspace_id,
+            connection.org,
+            state["agent"],
+        )
+        _reply(chat_id, "Got it. I’m working on that now.")
+    return jsonify({"ok": True})
 
 
 def _link_status(workspace_id, org):
@@ -99,12 +254,28 @@ def telegram_webhook():
     chat_id = chat.get("id")
     if not isinstance(chat_id, (int, str)) or not str(chat_id).strip():
         return jsonify({"ok": True})
-    parts = text.strip().split()
-    if len(parts) != 2 or parts[0].split("@", 1)[0] != "/start":
+    update_id = update.get("update_id")
+    parts = text.strip().split(maxsplit=1)
+    command = parts[0].split("@", 1)[0].lower() if parts else ""
+    if command != "/start":
+        return _handle_chat_message(update_id, chat_id, text)
+
+    if len(parts) == 1:
+        linked = TelegramConnection.query.filter_by(chat_id=str(chat_id)).all()
+        if linked:
+            orgs = sorted({connection.org for connection in linked})
+            org_prompt = f" First choose an organization with /org <slug>: {', '.join(orgs)}." if len(orgs) > 1 else ""
+            _reply(chat_id, f"Welcome back! Choose /diagnoser or /blogger to start a chat, or /help for commands.{org_prompt}")
+        else:
+            _reply(chat_id, "To connect, create a Telegram link in the Buggle dashboard, open it here, and press Start.")
+        return jsonify({"ok": True})
+
+    code = parts[1].strip()
+    if not code or len(code.split()) != 1:
         return jsonify({"ok": True})
 
     try:
-        link_target = redis.get_and_delete(_LINK_CODE_PREFIX + parts[1])
+        link_target = redis.get_and_delete(_LINK_CODE_PREFIX + code)
     except RedisUnavailable:
         return jsonify({"error": "link code service unavailable"}), 503
     if not isinstance(link_target, dict):
@@ -135,7 +306,10 @@ def telegram_webhook():
     current_app.logger.info("Telegram chat linked workspace=%s org=%s", workspace_id, org)
 
     try:
-        send_message(connection.chat_id, "Your Telegram is connected to Buggle. You’ll receive updates for this Fly organization here.")
+        send_message(
+            connection.chat_id,
+            "Your Telegram is connected to Buggle for this Fly organization. To chat, send /diagnoser or /blogger, then send your message. Use /cancel to stop.",
+        )
     except TelegramBlocked:
         db.session.delete(connection)
         db.session.commit()

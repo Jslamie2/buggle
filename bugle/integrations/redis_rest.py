@@ -46,6 +46,13 @@ class RedisRest:
             command.append("NX")
         return self.execute(*command)
 
+    def get(self, key):
+        value = self.execute("GET", key)
+        return json.loads(value) if value is not None else None
+
+    def delete(self, key):
+        return self.execute("DEL", key)
+
     def push(self, key, value):
         return self.execute("LPUSH", key, json.dumps(value, separators=(",", ":")))
 
@@ -142,6 +149,25 @@ class RedisRest:
             f"bugle:sprite:pipeline-cooldown:{scope}",
             "bugle:sprite:jobs",
             json.dumps(job, separators=(",", ":")),
+        )
+
+    def enqueue_telegram_message(self, update_id, job):
+        """Queue a Telegram chat message once, even if Telegram retries its webhook."""
+        script = """
+        if redis.call('SET', KEYS[1], '1', 'EX', 604800, 'NX') then
+          redis.call('LPUSH', KEYS[2], ARGV[1])
+          redis.call('LTRIM', KEYS[2], 0, 999)
+          return 1
+        end
+        return 0
+        """
+        return self.execute(
+            "EVAL",
+            script,
+            2,
+            f"bugle:telegram:update:{update_id}",
+            "bugle:sprite:jobs",
+            json.dumps(job, ensure_ascii=False, separators=(",", ":")),
         )
 
     def cache_logs(self, workspace_id, org, app, logs):

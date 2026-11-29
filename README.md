@@ -36,7 +36,8 @@ is an API.
 ## Project layout
 
 - `app.py`: creates the Flask app, applies request scoping and CORS, registers
-  routes, initializes the schema, and starts the background workers.
+  routes, and initializes the schema. Background jobs start only in the worker
+  process group.
 - `bugle/routes/`: HTTP handlers grouped by dashboard setup, Fly data,
   telemetry, and diagnosis summaries.
 - `bugle/services.py`: Fly API calls and short-lived, organization-scoped
@@ -44,7 +45,10 @@ is an API.
 - `bugle/fly_identity.py`: verifies the machine identity token used by SDK
   ingestion.
 - `bugle/workers.py`: redacts and persists incoming logs, caches recent lines,
-  queues Sprite pipeline jobs, and applies data retention.
+  queues Sprite pipeline jobs, polls saved Fly organizations, and applies data
+  retention. Fly runs this on one worker machine, separate from web replicas.
+- `worker_main.py`: keeps the worker process alive without opening an HTTP
+  server.
 - `bugle/context_builder.py`: assembles recent organization-scoped logs and
   request signals for diagnosis.
 - `repositories/`: SQL queries and schema migration code. `core.py` handles
@@ -83,6 +87,55 @@ the storage partition from it. Switching changes the in-memory token and org;
 disconnecting clears them in the browser and can remove the encrypted token via
 the delete route.
 
+## Telegram agent chat
+
+Set Telegram's webhook to `https://buggle.fly.dev/api/telegram/webhook` and
+configure the same webhook secret in `TELEGRAM_WEBHOOK_SECRET`. After linking
+from the dashboard, a user sends `/diagnoser` or `/blogger` to select an agent,
+then sends a normal message. The selection expires after 30 minutes; `/cancel`
+clears it and `/help` lists the commands. If one Telegram chat is linked to
+multiple organizations, choose the scope first with `/org <slug>`.
+
+The webhook places chat messages onto the existing Upstash list
+`bugle:sprite:jobs` as JSON like:
+
+```json
+{
+  "type": "telegram_message",
+  "workspace_id": "workspace-id",
+  "org": "joe-slamie",
+  "agent": "diagnoser",
+  "chat_id": "123456789",
+  "text": "Why is campus-connect returning 500 errors?",
+  "received_at": 1796000000.0
+}
+```
+
+The Sprite worker should use `workspace_id`, `org`, and the message text to
+load relevant app context, then reply using the internal action dispatcher:
+
+```http
+POST /api/agents
+Authorization: Bearer <BUGGLE_API_SECRET>
+Content-Type: application/json
+```
+
+```json
+{
+  "action": "send_message",
+  "workspace_id": "workspace-id",
+  "payload": {
+    "org": "joe-slamie",
+    "text": "The app is returning 500s because ..."
+  }
+}
+```
+
+`send_message` delivers to the Telegram chat linked to that workspace and
+organization. Telegram `update_id` values are deduplicated for seven days before
+jobs are pushed, so webhook retries do not enqueue the same incoming message
+again.
+
 ## Telemetry and diagnosis
 
 The Python WSGI service wraps itself in BugleMiddleware but bypasses that
@@ -91,12 +144,17 @@ SQL and deduplicated by request ID. App and machine rates are computed from
 those persisted events; organic = total - browser, and only stable
 user-scoped fingerprints count as distinct users.
 
-The dashboard fetches logs with its current Fly token. New log lines are
-redacted, deduplicated, and persisted. New logs and SDK hits update bounded hot
-Redis data and enqueue coalesced `run_pipeline` jobs for the Sprite worker.
-Sprite reads org-scoped context through `/api/agents` and stores diagnoses and
-summaries through that dispatcher. Neon remains durable; Redis values expire.
-There is no background Fly poller.
+The dashboard fetches logs with its current Fly token. The singleton worker
+also polls saved Fly organizations. New log lines are redacted, deduplicated,
+and persisted. New logs and SDK hits update bounded hot Redis data and enqueue
+coalesced `run_pipeline` jobs for the Sprite worker. Sprite reads org-scoped
+context through `/api/agents` and stores diagnoses and summaries through that
+dispatcher. Neon remains durable; Redis values expire.
+
+Fly's `app` process group handles HTTP only. The `worker` group polls saved org
+logs and runs retention cleanup. Keep one `worker` machine to avoid duplicate
+polls; scale the `app` group independently for web traffic. Locally, run
+`python worker_main.py` in a separate terminal to enable the background poller.
 
 ## Persistence cleanup
 

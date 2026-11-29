@@ -2,6 +2,7 @@
 
 import re
 import secrets
+import os
 from pathlib import Path
 
 from flask import Flask, g, jsonify, render_template, request, session
@@ -195,7 +196,9 @@ def create_app(test_config=None):
     app.config.setdefault("BUGLE_CORS_ORIGINS", [])
     with app.app_context():
         core_repo.init_db()
-    if not app.testing:
+    process_role = os.environ.get("BUGLE_PROCESS_ROLE", "web").strip().lower()
+    if not app.testing and process_role == "worker":
+        app.logger.info("Starting Bugle background worker role")
         start_background_workers(app)
     return app
 

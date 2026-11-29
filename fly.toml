@@ -4,15 +4,38 @@ primary_region = "iad"
 [build]
   dockerfile = "Dockerfile"
 
+[processes]
+  app = "gunicorn --bind 0.0.0.0:8080 --workers 1 --worker-class gthread --threads 4 --timeout 60 app:app"
+  worker = "python worker_main.py"
+
 [http_service]
   internal_port = 8080
   force_https = true
-  auto_stop_machines = "stop"
-  auto_start_machines = true
-  min_machines_running = 1
+  auto_stop_machines = "off"
+  auto_start_machines = false
+  min_machines_running = 2
+  processes = ["app"]
+
+  [[http_service.checks]]
+    grace_period = "30s"
+    interval = "15s"
+    method = "GET"
+    path = "/api/health"
+    timeout = "3s"
+
+  [http_service.concurrency]
+    type = "requests"
+    soft_limit = 3
+    hard_limit = 5
+
+[[vm]]
+  memory = "1gb"
+  cpu_kind = "shared"
+  cpus = 1
   processes = ["app"]
 
 [[vm]]
-  memory = "256mb"
+  memory = "512mb"
   cpu_kind = "shared"
   cpus = 1
+  processes = ["worker"]

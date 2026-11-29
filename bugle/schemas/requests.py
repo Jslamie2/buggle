@@ -150,10 +150,11 @@ class LogsQuerySchema(StrictRequestSchema):
 
 
 class TelegramWebhookRequestSchema(ma.Schema):
-    """Preserve only Telegram fields used by link-code handling."""
+    """Preserve Telegram fields used for linking and chat-message forwarding."""
     class Meta:
         unknown = EXCLUDE
 
+    update_id = fields.Integer(load_default=None, allow_none=True, validate=Range(min=0))
     message = fields.Dict(load_default=None, allow_none=True)
     edited_message = fields.Dict(load_default=None, allow_none=True)
 
