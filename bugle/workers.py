@@ -13,6 +13,7 @@ from bugle.events import EventEnvelope
 from bugle.integrations.redis_rest import RedisUnavailable, redis
 from bugle.services import FLY_API, MACHINES_API, decrypt_fly_token, fly_get
 from config import LOG_POLL_SECONDS
+from database import db
 from models import WorkspaceFlyOrganization
 from repositories import observability
 
@@ -137,25 +138,29 @@ def _poll_saved_org_logs(app):
     while True:
         try:
             with app.app_context():
-                mappings = WorkspaceFlyOrganization.query.filter(
+                mappings = db.session.query(
+                    WorkspaceFlyOrganization.workspace_id,
+                    WorkspaceFlyOrganization.org,
+                    WorkspaceFlyOrganization.encrypted_token,
+                ).filter(
                     WorkspaceFlyOrganization.encrypted_token.isnot(None),
                     WorkspaceFlyOrganization.encrypted_token != "",
                 ).all()
-                for mapping in mappings:
+                for workspace_id, org, encrypted_token in mappings:
                     try:
-                        token = decrypt_fly_token(mapping.encrypted_token)
+                        token = decrypt_fly_token(encrypted_token)
                         status, payload = fly_get(
-                            mapping.workspace_id,
+                            workspace_id,
                             MACHINES_API,
                             "/v1/apps",
-                            params={"org_slug": mapping.org},
-                            org=mapping.org,
+                            params={"org_slug": org},
+                            org=org,
                             token=token,
                         )
                         if status != 200 or not isinstance(payload, dict):
                             app.logger.warning(
                                 "Saved-org app poll failed org=%s status=%s",
-                                mapping.org,
+                                org,
                                 status,
                             )
                             continue
@@ -167,10 +172,10 @@ def _poll_saved_org_logs(app):
                         machines_by_app = {}
                         for app_name in app_names:
                             machine_status, machines = fly_get(
-                                mapping.workspace_id,
+                                workspace_id,
                                 MACHINES_API,
                                 f"/v1/apps/{quote(app_name, safe='')}/machines",
-                                org=mapping.org,
+                                org=org,
                                 token=token,
                             )
                             if machine_status == 200 and isinstance(machines, list):
@@ -183,19 +188,19 @@ def _poll_saved_org_logs(app):
                                     if isinstance(machine, dict)
                                 ]
                             log_status, log_payload = fly_get(
-                                mapping.workspace_id,
+                                workspace_id,
                                 FLY_API,
                                 f"/api/v1/apps/{quote(app_name, safe='')}/logs",
                                 params={"limit": 100},
                                 scheme="FlyV1",
                                 timeout=15,
-                                org=mapping.org,
+                                org=org,
                                 token=token,
                             )
                             if log_status == 200:
                                 _persist_logs(
-                                    mapping.workspace_id,
-                                    mapping.org,
+                                    workspace_id,
+                                    org,
                                     app_name,
                                     log_payload,
                                 )
@@ -203,21 +208,20 @@ def _poll_saved_org_logs(app):
                                 app.logger.warning(
                                     "Saved-org log poll failed app=%s org=%s status=%s",
                                     app_name,
-                                    mapping.org,
+                                    org,
                                     log_status,
                                 )
                         observability.sync_apps_and_machines(
-                            mapping.workspace_id,
-                            mapping.org,
+                            workspace_id,
+                            org,
                             app_names,
                             machines_by_app,
                         )
                     except Exception:
                         app.logger.exception(
-                            "Saved-org polling failed org=%s", mapping.org
+                            "Saved-org polling failed org=%s", org
                         )
                     finally:
-                        from database import db
                         db.session.remove()
         except Exception:
             app.logger.exception("Saved-org log poller failed")
