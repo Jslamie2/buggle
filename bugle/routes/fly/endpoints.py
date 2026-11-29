@@ -19,8 +19,6 @@ from bugle.services import (
     get_machines,
     requested_org,
     save_fly_token,
-    saved_fly_token,
-    validate_fly_org_token,
 )
 from repositories import core as core_repo
 from repositories import observability
@@ -88,10 +86,24 @@ def _apps_for_token(token, org):
             headers=fly_headers(token),
             timeout=15,
         )
-        response.raise_for_status()
-        payload = response.json()
     except requests.RequestException:
         return None, (jsonify({"error": "could not reach Fly apps API"}), 502)
+    if response.status_code in {401, 403}:
+        return None, (
+            jsonify({
+                "error": "Fly rejected this token or it cannot access this organization",
+                "code": "fly_token_required",
+            }),
+            response.status_code,
+        )
+    if response.status_code >= 400:
+        status = response.status_code if response.status_code < 500 else 502
+        return None, (
+            jsonify({"error": "Fly app lookup failed", "upstream_status": response.status_code}),
+            status,
+        )
+    try:
+        payload = response.json()
     except ValueError:
         return None, (jsonify({"error": "Fly returned a non-JSON apps response"}), 502)
     values = payload.get("apps", []) if isinstance(payload, dict) else []
@@ -145,19 +157,18 @@ def connect_fly():
         org = organizations[0]["slug"]
     if not _slug_re.fullmatch(org):
         return jsonify({"error": "valid Fly organization slug is required"}), 400
-    valid, status, detail = validate_fly_org_token(token, org)
-    if not valid:
-        return jsonify({"error": detail, "code": "fly_token_required"}), status
     org = org.lower()
+    # This request both validates token access to the selected org and supplies
+    # the app list. Avoid a separate validation request before fetching apps.
+    apps, error = _apps_for_token(token, org)
+    if error:
+        return error
     workspace_id = core_repo.ensure_fly_org_workspace(org)
     try:
         save_fly_token(workspace_id, org.lower(), token)
     except (RuntimeError, ValueError) as exc:
         db.session.rollback()
         return jsonify({"error": str(exc)}), 503
-    apps, error = _apps_for_token(token, org)
-    if error:
-        return error
     with _cache_lock:
         for key in [key for key in _app_cache if key[0] == workspace_id]:
             _app_cache.pop(key, None)
