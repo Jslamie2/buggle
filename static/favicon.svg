@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120">
+  <title>Buggle beetle</title>
+  <g stroke="#FF7A1A" stroke-width="4" stroke-linecap="round">
+    <path d="M38 72 22 84M36 88 22 98M82 72 98 84M84 88 98 98" />
+  </g>
+  <ellipse cx="38" cy="66" rx="20" ry="30" fill="#8B5CF6" opacity=".55" transform="rotate(-18 38 66)" />
+  <ellipse cx="82" cy="66" rx="20" ry="30" fill="#8B5CF6" opacity=".55" transform="rotate(18 82 66)" />
+  <ellipse cx="60" cy="70" rx="34" ry="38" fill="#FF2E88" stroke="#D61E6E" stroke-width="2" />
+  <path d="M60 34v70" stroke="#D61E6E" stroke-width="2" />
+  <g fill="#FF7A1A">
+    <circle cx="46" cy="56" r="6" />
+    <circle cx="74" cy="56" r="6" />
+    <circle cx="44" cy="82" r="5" />
+    <circle cx="76" cy="82" r="5" />
+    <circle cx="60" cy="92" r="4" />
+    <circle cx="40" cy="4" r="3" />
+    <circle cx="80" cy="4" r="3" />
+  </g>
+  <path d="M54 16Q48 6 40 4M66 16Q72 6 80 4" fill="none" stroke="#FF7A1A" stroke-width="3" stroke-linecap="round" />
+  <circle cx="60" cy="30" r="16" fill="#1A1A1E" stroke="#FF2E88" stroke-width="2" />
+  <circle cx="54" cy="28" r="6" fill="#FFF" />
+  <circle cx="66" cy="28" r="6" fill="#FFF" />
+  <circle cx="55" cy="29" r="3" fill="#0A0A0B" />
+  <circle cx="67" cy="29" r="3" fill="#0A0A0B" />
+  <circle cx="56" cy="27" r="1" fill="#FFF" />
+  <circle cx="68" cy="27" r="1" fill="#FFF" />
+</svg>

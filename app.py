@@ -5,7 +5,7 @@ import secrets
 import os
 from pathlib import Path
 
-from flask import Flask, g, jsonify, render_template, request, session
+from flask import Flask, g, jsonify, render_template, request, send_file, session
 from sqlalchemy import event
 from werkzeug.exceptions import HTTPException
 from bugle_sdk import BugleMiddleware
@@ -175,6 +175,12 @@ def create_app(test_config=None):
     def home():
         """Render the standalone Buggle mascot page at the site root."""
         return render_template("index.html")
+
+    @app.get("/favicon.svg")
+    def favicon():
+        """Serve the Buggle beetle avatar as the browser tab icon."""
+        icon_path = Path(__file__).resolve().parent / "static" / "favicon.svg"
+        return send_file(icon_path, mimetype="image/svg+xml", max_age=86400)
 
     @app.errorhandler(Exception)
     def internal_error(error):

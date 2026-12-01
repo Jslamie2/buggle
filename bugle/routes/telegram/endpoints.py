@@ -56,34 +56,45 @@ def _handle_chat_message(update_id, chat_id, text):
         current_app.logger.warning("Telegram chat state lookup unavailable")
         return jsonify({"error": "chat is temporarily unavailable; please try again"}), 503
 
-    if command == "/org":
+    if command == "/org" or len(connections) > 1:
         parts = message.split(maxsplit=1)
-        if len(parts) != 2:
+        requested_org = parts[1].strip().lower() if command == "/org" and len(parts) == 2 else ""
+        if command != "/org":
+            # The bot may ask the user to reply with an organization name
+            # instead of typing the explicit /org command.
+            requested_org = next(
+                (item.org.lower() for item in connections if item.org.lower() == message.lower()),
+                "",
+            )
+        if command == "/org" and not requested_org:
             orgs = ", ".join(sorted({item.org for item in connections}))
             _reply(chat_id, f"Choose an organization with /org <slug>. Linked organizations: {orgs}")
             return jsonify({"ok": True})
-        requested_org = parts[1].strip().lower()
-        connection = next((item for item in connections if item.org.lower() == requested_org), None)
-        if connection is None:
+        selected_connection = next(
+            (item for item in connections if item.org.lower() == requested_org),
+            None,
+        )
+        if requested_org and selected_connection is None:
             orgs = ", ".join(sorted({item.org for item in connections}))
             _reply(chat_id, f"That organization is not linked to this chat. Linked organizations: {orgs}")
             return jsonify({"ok": True})
-        selected_agent = state.get("agent") if isinstance(state, dict) else None
-        try:
-            redis.set(
-                state_key,
-                {
-                    "workspace_id": connection.workspace_id,
-                    "org": connection.org,
-                    "agent": selected_agent if selected_agent in {"diagnoser", "blogger"} else None,
-                },
-                ttl=_CHAT_STATE_TTL_SECONDS,
-            )
-        except RedisUnavailable:
-            current_app.logger.warning("Telegram organization selection could not be stored")
-            return jsonify({"error": "chat is temporarily unavailable; please try again"}), 503
-        _reply(chat_id, f"Using organization {connection.org}. Choose /diagnoser or /blogger to chat.")
-        return jsonify({"ok": True})
+        if selected_connection is not None:
+            selected_agent = state.get("agent") if isinstance(state, dict) else None
+            try:
+                redis.set(
+                    state_key,
+                    {
+                        "workspace_id": selected_connection.workspace_id,
+                        "org": selected_connection.org,
+                        "agent": selected_agent if selected_agent in {"diagnoser", "blogger"} else None,
+                    },
+                    ttl=_CHAT_STATE_TTL_SECONDS,
+                )
+            except RedisUnavailable:
+                current_app.logger.warning("Telegram organization selection could not be stored")
+                return jsonify({"error": "chat is temporarily unavailable; please try again"}), 503
+            _reply(chat_id, f"Using organization {selected_connection.org}. Choose /diagnoser or /blogger to chat.")
+            return jsonify({"ok": True})
 
     if len(connections) == 1:
         connection = connections[0]
@@ -238,7 +249,17 @@ def telegram_webhook():
     if not TELEGRAM_WEBHOOK_SECRET:
         return jsonify({"error": "Telegram webhook is not configured"}), 503
     supplied = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
-    if not hmac.compare_digest(supplied, TELEGRAM_WEBHOOK_SECRET):
+    # Telegram only sends ASCII secret tokens. Strip accidental quote marks
+    # copied into Fly secrets, then compare bytes so malformed Unicode config
+    # cannot turn webhook requests into 500 responses.
+    expected = TELEGRAM_WEBHOOK_SECRET.strip().strip("\"'“”‘’")
+    try:
+        supplied_bytes = supplied.encode("ascii")
+        expected_bytes = expected.encode("ascii")
+    except UnicodeEncodeError:
+        current_app.logger.error("Telegram webhook secret must contain ASCII characters")
+        return jsonify({"error": "Telegram webhook is not configured correctly"}), 503
+    if not expected_bytes or not hmac.compare_digest(supplied_bytes, expected_bytes):
         return jsonify({"error": "unauthorized webhook"}), 401
 
     update, error = load_json_body(TELEGRAM_WEBHOOK_SCHEMA)
